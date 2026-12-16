@@ -42,14 +42,18 @@ async function findTopYoutubeVideoId(query, fetchFn) {
   const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}`;
   try {
     const res = await fetchFn(searchUrl, {
-      headers: { "User-Agent": "Mozilla/5.0" },
-      signal: AbortSignal.timeout(6000)
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9"
+      },
+      signal: AbortSignal.timeout(8000)
     });
     if (!res.ok) {
       return null;
     }
     const html = await res.text();
-    const match = html.match(/"videoId":"([A-Za-z0-9_-]{11})"/);
+    const match = html.match(/"videoId"\s*:\s*"([A-Za-z0-9_-]{11})"/);
     return match?.[1] ?? null;
   } catch {
     return null;
@@ -88,7 +92,11 @@ export function createMediaActions(options = {}) {
         if (out.code !== 0) {
           return { ok: false, message: out.stderr || "Unable to open Spotify search." };
         }
-        return { ok: true, message: `Searching ${query} on Spotify.`, data: { uri } };
+        await ctx.runCommand("osascript", [
+          "-e",
+          'tell application "Spotify" to activate\ndelay 1.2\ntry\n  tell application "System Events" to tell process "Spotify" to click (first button of front window whose description contains "Play")\nend try'
+        ]);
+        return { ok: true, message: `Playing ${query} on Spotify.`, data: { uri } };
       }
     },
     {
