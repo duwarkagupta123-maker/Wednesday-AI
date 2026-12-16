@@ -163,26 +163,23 @@ final class WakeWordDetector {
   private var task: SFSpeechRecognitionTask?
   private var recycleTimer: Timer?
   private var inlineDebounceTimer: Timer?
-  private var retryWorkItem: DispatchWorkItem?
+  private var vadIdleTimer: Timer?
   private var pendingInlineCommand = ""
   private var isListening = false
   private var isEngineRunning = false
-  private var consecutiveErrors = 0
   private var onWakeHandler: ((String) -> Void)?
   private let wakeWords = ["hey wednesday", "ok wednesday", "okay wednesday", "wednesday", "hey jarvis", "jarvis"]
+  private let vadThreshold: Float = 0.015
 
   func start(onWake: @escaping (String) -> Void) {
     stop()
     onWakeHandler = onWake
     isListening = true
-    consecutiveErrors = 0
 
     SFSpeechRecognizer.requestAuthorization { [weak self] status in
       DispatchQueue.main.async {
         guard let self = self, self.isListening, status == .authorized else { return }
-        if self.ensureAudioEngineRunning() {
-          self.beginRecognitionTask()
-        }
+        _ = self.ensureAudioEngineRunning()
       }
     }
   }
@@ -193,11 +190,23 @@ final class WakeWordDetector {
     recycleTimer = nil
     inlineDebounceTimer?.invalidate()
     inlineDebounceTimer = nil
-    retryWorkItem?.cancel()
-    retryWorkItem = nil
+    vadIdleTimer?.invalidate()
+    vadIdleTimer = nil
     pendingInlineCommand = ""
-    consecutiveErrors = 0
     cleanupAudio()
+  }
+
+  private func bufferRMS(_ buffer: AVAudioPCMBuffer) -> Float {
+    guard let channelData = buffer.floatChannelData else { return 0 }
+    let frameLength = Int(buffer.frameLength)
+    guard frameLength > 0 else { return 0 }
+    let samples = channelData[0]
+    var sum: Float = 0
+    for i in 0..<frameLength {
+      let s = samples[i]
+      sum += s * s
+    }
+    return sqrtf(sum / Float(frameLength))
   }
 
   private func ensureAudioEngineRunning() -> Bool {
@@ -209,7 +218,13 @@ final class WakeWordDetector {
     guard format.sampleRate > 0 && format.channelCount > 0 else { return false }
     inputNode.removeTap(onBus: 0)
     inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-      self?.request?.append(buffer)
+      guard let self = self, self.isListening else { return }
+      self.request?.append(buffer)
+      if self.bufferRMS(buffer) >= self.vadThreshold {
+        DispatchQueue.main.async {
+          self.onSpeechActivityDetected()
+        }
+      }
     }
 
     audioEngine.prepare()
@@ -223,9 +238,29 @@ final class WakeWordDetector {
     }
   }
 
+  private func onSpeechActivityDetected() {
+    guard isListening else { return }
+    resetVadIdleTimer()
+    if task == nil {
+      beginRecognitionTask()
+    }
+  }
+
+  private func resetVadIdleTimer() {
+    vadIdleTimer?.invalidate()
+    vadIdleTimer = Timer.scheduledTimer(withTimeInterval: 3.5, repeats: false) { [weak self] _ in
+      guard let self = self, self.isListening else { return }
+      if self.pendingInlineCommand.isEmpty {
+        self.finishCurrentTask()
+      }
+    }
+  }
+
   private func finishCurrentTask() {
     recycleTimer?.invalidate()
     recycleTimer = nil
+    vadIdleTimer?.invalidate()
+    vadIdleTimer = nil
     request?.endAudio()
     request = nil
     task?.cancel()
@@ -236,8 +271,6 @@ final class WakeWordDetector {
     guard isListening, let recognizer = recognizer, recognizer.isAvailable else { return }
     guard ensureAudioEngineRunning() else { return }
     finishCurrentTask()
-    retryWorkItem?.cancel()
-    retryWorkItem = nil
 
     let req = SFSpeechAudioBufferRecognitionRequest()
     req.shouldReportPartialResults = true
@@ -245,10 +278,11 @@ final class WakeWordDetector {
       req.requiresOnDeviceRecognition = true
     }
     self.request = req
+    resetVadIdleTimer()
 
-    // Recycle Apple's ~60s speech session cleanly every 45s without stopping AVAudioEngine
+    // Recycle Apple's ~60s speech session cleanly every 45s if continuous speech occurs
     recycleTimer = Timer.scheduledTimer(withTimeInterval: 45.0, repeats: false) { [weak self] _ in
-      guard let self = self, self.isListening else { return }
+      guard let self = self, self.isListening, self.task != nil else { return }
       self.beginRecognitionTask()
     }
 
@@ -256,7 +290,6 @@ final class WakeWordDetector {
       DispatchQueue.main.async {
         guard let self = self, self.isListening else { return }
         if let result = result {
-          self.consecutiveErrors = 0
           let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
           if let command = self.matchWakeWord(in: text) {
             if command.isEmpty && self.pendingInlineCommand.isEmpty {
@@ -274,7 +307,7 @@ final class WakeWordDetector {
                 return
               }
               self.inlineDebounceTimer?.invalidate()
-              self.inlineDebounceTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { [weak self] _ in
+              self.inlineDebounceTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: false) { [weak self] _ in
                 guard let self = self, self.isListening else { return }
                 let finalCmd = self.pendingInlineCommand
                 let cb = self.onWakeHandler
@@ -284,18 +317,10 @@ final class WakeWordDetector {
             }
           }
           if result.isFinal {
-            self.beginRecognitionTask()
+            self.finishCurrentTask()
           }
         } else if error != nil && self.isListening {
-          self.consecutiveErrors += 1
-          let delay = min(15.0, 1.5 * pow(2.0, Double(min(self.consecutiveErrors - 1, 3))))
-          let work = DispatchWorkItem { [weak self] in
-            if self?.isListening == true {
-              self?.beginRecognitionTask()
-            }
-          }
-          self.retryWorkItem = work
-          DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+          self.finishCurrentTask()
         }
       }
     }
@@ -803,7 +828,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   private let speechListener = LiveSpeechListener()
   private let wakeDetector = WakeWordDetector()
   private var wakeToggleItem: NSMenuItem!
-  private var wakeEnabled = false
+  private var wakeEnabled = true
   private var pollTimer: Timer?
   private var spaceHotKeyRef: EventHotKeyRef?
   private var micHotKeyRef: EventHotKeyRef?
@@ -845,7 +870,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     menu.addItem(makeItem("Speak Command (⌥+M)", action: #selector(triggerVoiceCommand), key: "m"))
     menu.addItem(makeItem("Type Command (⌥+Space)", action: #selector(toggleCommandBar), key: " "))
     wakeToggleItem = makeItem("Wake Word (Jarvis / Wednesday)", action: #selector(toggleWakeWord), key: "w")
-    wakeToggleItem.state = .off
+    wakeToggleItem.state = .on
     menu.addItem(wakeToggleItem)
     menu.addItem(makeItem("Preview Orb", action: #selector(previewOrb), key: "o"))
     menu.addItem(NSMenuItem.separator())
@@ -980,7 +1005,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
 
     speechListener.start(
       initialIdleSeconds: 5.0,
-      endOfSpeechSeconds: 1.1,
+      endOfSpeechSeconds: 0.75,
       onPartial: { [weak self] partial in
         self?.orbController.apply(state: "listening", text: partial)
       },
@@ -1054,7 +1079,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
       let escaped = text.replacingOccurrences(of: "'", with: "'\\''")
       let task = Process()
       task.launchPath = "/bin/zsh"
-      task.arguments = ["-lc", "cd '\(self.projectRoot)' && node src/cli.mjs --gui-confirm '\(escaped)'"]
+      task.arguments = ["-c", "cd '\(self.projectRoot)' && node src/cli.mjs --gui-confirm '\(escaped)'"]
       var env = ProcessInfo.processInfo.environment
       env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
       task.environment = env
@@ -1102,11 +1127,14 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
 
     let sayTask = Process()
     sayTask.launchPath = "/bin/zsh"
-    let cmd = "if command -v edge-tts >/dev/null 2>&1 && edge-tts --voice='\(neuralVoice)' --text='\(escapedSpoken)' --write-media='\(tmpMp3)' >/dev/null 2>&1; then /usr/bin/afplay '\(tmpMp3)'; rm -f '\(tmpMp3)'; else rm -f '\(tmpMp3)'; /usr/bin/say -v '\(voiceName)' -r 185 '\(escapedSpoken)'; fi"
+    let useEdgeTts = ProcessInfo.processInfo.environment["WEDNESDAY_TTS"] == "edge"
+    let cmd = useEdgeTts
+      ? "if command -v edge-tts >/dev/null 2>&1 && edge-tts --voice='\(neuralVoice)' --text='\(escapedSpoken)' --write-media='\(tmpMp3)' >/dev/null 2>&1; then /usr/bin/afplay '\(tmpMp3)'; rm -f '\(tmpMp3)'; else rm -f '\(tmpMp3)'; /usr/bin/say -v '\(voiceName)' -r 188 '\(escapedSpoken)'; fi"
+      : "/usr/bin/say -v '\(voiceName)' -r 188 '\(escapedSpoken)'"
     var env = ProcessInfo.processInfo.environment
     env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\(NSHomeDirectory())/Library/Python/3.15/bin"
     sayTask.environment = env
-    sayTask.arguments = ["-lc", cmd]
+    sayTask.arguments = ["-c", cmd]
     self.activeSayProcess = sayTask
     try? sayTask.run()
     sayTask.waitUntilExit()
