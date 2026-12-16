@@ -1421,6 +1421,9 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
 
   private func speakAndShow(_ replyText: String, allowFollowUp: Bool) {
     let spoken = replyText
+      .replacingOccurrences(of: "&quot;", with: "\"")
+      .replacingOccurrences(of: "&#39;", with: "'")
+      .replacingOccurrences(of: "&amp;", with: "&")
       .replacingOccurrences(of: "`", with: "")
       .replacingOccurrences(of: "*", with: "")
       .replacingOccurrences(of: "\r", with: " ")

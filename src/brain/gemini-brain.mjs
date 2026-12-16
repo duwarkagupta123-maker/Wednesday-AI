@@ -69,7 +69,7 @@ export class GeminiBrain {
         },
         contents: [{ role: "user", parts: [{ text: clean }] }],
         generationConfig: {
-          temperature: 0.1,
+          temperature: 0.45,
           responseMimeType: "application/json"
         }
       }),

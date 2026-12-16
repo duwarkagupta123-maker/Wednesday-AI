@@ -12,6 +12,7 @@ import { ActionRegistry } from "./core/action-registry.mjs";
 import { SafetyGuard } from "./core/safety-guard.mjs";
 import { WednesdayAssistant } from "./core/assistant.mjs";
 import { createSystemCommandRunner } from "./core/command-runner.mjs";
+import { ChatHistory } from "./core/chat-history.mjs";
 import { createMacosActions } from "./actions/macos-actions.mjs";
 import { createScreenActions } from "./actions/screen-actions.mjs";
 import { createScreenAgentAction } from "./actions/screen-agent.mjs";
@@ -60,6 +61,7 @@ function printHelp(assistant) {
 function createCliAssistant(rl, useGuiConfirm = false) {
   const runCommand = createSystemCommandRunner();
   const memoryStore = new MemoryStore();
+  const chatHistory = new ChatHistory();
   const registry = new ActionRegistry();
   for (const handler of [
     ...createMacosActions(),
@@ -81,14 +83,16 @@ function createCliAssistant(rl, useGuiConfirm = false) {
 
   const brain = createBrain(undefined, {
     actions: registry.list(),
-    getMemoryContext: () => memoryStore.getPromptContext()
+    getMemoryContext: () =>
+      [memoryStore.getPromptContext(), chatHistory.toPromptContext()].filter(Boolean).join("\n\n")
   });
 
   const assistant = new WednesdayAssistant({
     brain,
     registry,
     safetyGuard,
-    runCommand
+    runCommand,
+    onTurnComplete: (input, summary) => chatHistory.appendTurn(input, summary)
   });
 
   return { assistant, safetyGuard, brainName: brain.name, runCommand };

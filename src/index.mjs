@@ -15,6 +15,7 @@
 export { ActionRegistry } from "./core/action-registry.mjs";
 export { SafetyGuard } from "./core/safety-guard.mjs";
 export { WednesdayAssistant } from "./core/assistant.mjs";
+export { ChatHistory } from "./core/chat-history.mjs";
 export { createSystemCommandRunner } from "./core/command-runner.mjs";
 export { createMacosActions } from "./actions/macos-actions.mjs";
 export { createScreenActions } from "./actions/screen-actions.mjs";

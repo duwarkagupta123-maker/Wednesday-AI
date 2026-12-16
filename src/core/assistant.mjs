@@ -15,20 +15,24 @@ export class WednesdayAssistant {
   #safetyGuard;
   /** @type {import("./types.mjs").CommandRunner} */
   #runCommand;
+  /** @type {((input: string, summary: string) => void) | undefined} */
+  #onTurnComplete;
 
   /**
    * @param {{
    *   brain: import("./types.mjs").BrainProvider,
    *   registry: import("./action-registry.mjs").ActionRegistry,
    *   safetyGuard: import("./safety-guard.mjs").SafetyGuard,
-   *   runCommand: import("./types.mjs").CommandRunner
+   *   runCommand: import("./types.mjs").CommandRunner,
+   *   onTurnComplete?: (input: string, summary: string) => void
    * }} deps
    */
-  constructor({ brain, registry, safetyGuard, runCommand }) {
+  constructor({ brain, registry, safetyGuard, runCommand, onTurnComplete }) {
     this.#brain = brain;
     this.#registry = registry;
     this.#safetyGuard = safetyGuard;
     this.#runCommand = runCommand;
+    this.#onTurnComplete = onTurnComplete;
   }
 
   /**
@@ -45,6 +49,17 @@ export class WednesdayAssistant {
     const results = [];
     for (const intent of intents) {
       results.push(await this.executeIntent(intent));
+    }
+    const summary = results
+      .map((r) => r.message)
+      .filter(Boolean)
+      .join(" ");
+    if (summary && this.#onTurnComplete) {
+      try {
+        this.#onTurnComplete(input, summary);
+      } catch {
+        // Ignore history persistence errors so commands never fail.
+      }
     }
     return Object.freeze(results);
   }
