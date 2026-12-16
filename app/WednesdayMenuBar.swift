@@ -158,6 +158,8 @@ final class WakeWordDetector {
   private var request: SFSpeechAudioBufferRecognitionRequest?
   private var task: SFSpeechRecognitionTask?
   private var recycleTimer: Timer?
+  private var inlineDebounceTimer: Timer?
+  private var pendingInlineCommand = ""
   private var isListening = false
   private var onWakeHandler: ((String) -> Void)?
   private let wakeWords = ["hey wednesday", "ok wednesday", "okay wednesday", "wednesday", "hey jarvis", "jarvis"]
@@ -179,6 +181,9 @@ final class WakeWordDetector {
     isListening = false
     recycleTimer?.invalidate()
     recycleTimer = nil
+    inlineDebounceTimer?.invalidate()
+    inlineDebounceTimer = nil
+    pendingInlineCommand = ""
     cleanupAudio()
   }
 
@@ -218,10 +223,29 @@ final class WakeWordDetector {
         if let result = result {
           let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
           if let command = self.matchWakeWord(in: text) {
-            let cb = self.onWakeHandler
-            self.stop()
-            cb?(command)
-            return
+            if command.isEmpty && self.pendingInlineCommand.isEmpty {
+              let cb = self.onWakeHandler
+              self.stop()
+              cb?("")
+              return
+            }
+            if !command.isEmpty {
+              self.pendingInlineCommand = command
+              if result.isFinal {
+                let cb = self.onWakeHandler
+                self.stop()
+                cb?(command)
+                return
+              }
+              self.inlineDebounceTimer?.invalidate()
+              self.inlineDebounceTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: false) { [weak self] _ in
+                guard let self = self, self.isListening else { return }
+                let finalCmd = self.pendingInlineCommand
+                let cb = self.onWakeHandler
+                self.stop()
+                cb?(finalCmd)
+              }
+            }
           }
           if result.isFinal {
             self.beginSession()
@@ -814,7 +838,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   }
 
   private func resumeWakeWordIfNeeded() {
-    guard wakeEnabled, !isVoiceBusy, !commandBar.isVisible else { return }
+    guard wakeEnabled, !isVoiceBusy, !isManualOrbActive, !commandBar.isVisible else { return }
     wakeDetector.start { [weak self] afterWake in
       guard let self = self, !self.isVoiceBusy else { return }
       self.pausePlayingMedia()
@@ -1089,7 +1113,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     cancelCurrentActivity()
     let task = Process()
     task.launchPath = "/bin/zsh"
-    task.arguments = ["-lc", "pkill -x rec; pkill -x whisper-cli; pkill -x say"]
+    task.arguments = ["-lc", "pkill -x rec; pkill -x whisper-cli; pkill -x say; pkill -x afplay; rm -f /tmp/wednesday-say-*.mp3"]
     try? task.run()
   }
 
