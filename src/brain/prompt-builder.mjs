@@ -1,0 +1,99 @@
+/**
+ * Shared prompt builder and strict JSON response parser for AI BrainProviders.
+ * @module brain/prompt-builder
+ */
+
+/**
+ * Build a system prompt describing available macOS actions.
+ * @param {readonly { name: string, description: string }[]} [actions]
+ * @returns {string}
+ */
+export function buildSystemPrompt(actions = []) {
+  const actionList =
+    actions.length > 0
+      ? actions.map((a) => `- ${a.name}: ${a.description}`).join("\n")
+      : "- open_app, open_url, set_volume, get_volume, toggle_dark_mode, take_screenshot, system_info, say, lock_screen, run_routine, run_shell";
+
+  return [
+    "You are Wednesday, an intelligent macOS assistant that understands English and Hinglish.",
+    "Convert the user's request into a JSON array of action intents.",
+    "Available actions (use exact param keys):",
+    actionList,
+    "Key param examples: open_app {\"app\":\"Chrome\"}, close_app {\"app\":\"Chrome\"}, open_url {\"url\":\"https://...\"}, set_volume {\"level\":40}, open_folder {\"folder\":\"downloads\"}, reply {\"text\":\"...\"}.",
+    "Rules:",
+    "1. Return ONLY valid JSON in this shape: {\"intents\": [{\"action\": \"<action_name>\", \"params\": { ... }}]}.",
+    "2. No markdown fences or extra prose outside JSON.",
+    "3. Split multi-step requests into multiple ordered items in \"intents\".",
+    "4. NEVER return an empty intents array []. If no Mac action applies, ALWAYS return {\"intents\": [{\"action\": \"reply\", \"params\": {\"text\": \"<short 1-sentence answer in English or Hinglish>\"}}]}."
+  ].join("\n");
+}
+
+/**
+ * Extract and validate ActionIntents from an LLM text response.
+ * @param {string} rawResponse
+ * @param {string} [rawText]
+ * @returns {readonly import("../core/types.mjs").ActionIntent[]}
+ */
+export function parseBrainJsonResponse(rawResponse, rawText) {
+  const trimmed = rawResponse.trim();
+  if (!trimmed) {
+    return [];
+  }
+
+  const unfenced = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  /** @type {unknown} */
+  let parsed;
+  try {
+    parsed = JSON.parse(unfenced);
+  } catch {
+    throw new Error("AI brain returned invalid JSON.");
+  }
+
+  const candidateList = Array.isArray(parsed)
+    ? parsed
+    : parsed && typeof parsed === "object" && Array.isArray(/** @type {{ intents?: unknown }} */ (parsed).intents)
+      ? /** @type {{ intents: unknown[] }} */ (parsed).intents
+      : parsed && typeof parsed === "object" && typeof (/** @type {{ action?: unknown }} */ (parsed).action) === "string"
+        ? [parsed]
+        : null;
+
+  if (!candidateList) {
+    if (parsed && typeof parsed === "object") {
+      const obj = /** @type {Record<string, unknown>} */ (parsed);
+      const fallbackText = ["reply", "answer", "response", "message", "text"]
+        .map((k) => obj[k])
+        .find((v) => typeof v === "string" && v.trim().length > 0);
+      if (typeof fallbackText === "string") {
+        return Object.freeze([
+          { action: "reply", params: { text: fallbackText.trim() }, ...(rawText ? { rawText } : {}) }
+        ]);
+      }
+    }
+    throw new Error("AI brain JSON must be an array of intents.");
+  }
+
+  /** @type {import("../core/types.mjs").ActionIntent[]} */
+  const intents = [];
+  for (const item of candidateList) {
+    if (!item || typeof item !== "object") {
+      continue;
+    }
+    const record = /** @type {Record<string, unknown>} */ (item);
+    const action = typeof record["action"] === "string" ? record["action"].trim() : "";
+    if (!action) {
+      continue;
+    }
+    const rawParams = record["params"];
+    const params =
+      rawParams && typeof rawParams === "object" && !Array.isArray(rawParams)
+        ? /** @type {Record<string, unknown>} */ (rawParams)
+        : {};
+    intents.push({ action, params, ...(rawText ? { rawText } : {}) });
+  }
+
+  return Object.freeze(intents);
+}

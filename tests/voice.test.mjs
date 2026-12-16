@@ -1,0 +1,98 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { MacosSpeaker } from "../src/voice/speaker.mjs";
+import { VoiceListener } from "../src/voice/listener.mjs";
+import { detectVoiceCapabilities } from "../src/voice/voice-capabilities.mjs";
+import { showMacosConfirmDialog } from "../src/voice/popup.mjs";
+
+describe("MacosSpeaker", () => {
+  it("invokes macOS 'say' with optional voice", async () => {
+    /** @type {{ cmd: string, args: readonly string[] }[]} */
+    const calls = [];
+    const speaker = new MacosSpeaker(async (cmd, args) => {
+      calls.push({ cmd, args });
+      return { code: 0, stdout: "", stderr: "" };
+    }, "Samantha");
+
+    assert.equal(await speaker.speak("Hello Wednesday"), true);
+    assert.deepEqual(calls[0], { cmd: "say", args: ["-v", "Samantha", "Hello Wednesday"] });
+    assert.equal(await speaker.speak("   "), false);
+  });
+});
+
+describe("detectVoiceCapabilities", () => {
+  it("detects installed binaries via which", async () => {
+    const caps = await detectVoiceCapabilities(async (_cmd, args) => {
+      const bin = args[0] ?? "";
+      const installed = bin === "say" || bin === "osascript";
+      return { code: installed ? 0 : 1, stdout: installed ? `/usr/bin/${bin}` : "", stderr: "" };
+    });
+
+    assert.equal(caps.say, true);
+    assert.equal(caps.osascript, true);
+    assert.equal(caps.rec, false);
+    assert.equal(caps.whisper, false);
+  });
+});
+
+describe("VoiceListener", () => {
+  it("uses whisper-cli when rec and whisper-cli are available", async () => {
+    const listener = new VoiceListener(async (cmd, args) => {
+      if (cmd === "which") {
+        const bin = args[0] ?? "";
+        const ok = bin === "rec" || bin === "whisper-cli";
+        return { code: ok ? 0 : 1, stdout: ok ? `/opt/homebrew/bin/${bin}` : "", stderr: "" };
+      }
+      if (cmd === "rec") {
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      if (cmd === "whisper-cli") {
+        return { code: 0, stdout: "chrome khol", stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "" };
+    }, 3);
+
+    const result = await listener.listenOnce();
+    assert.equal(result.mode, "whisper");
+    assert.equal(result.text, "chrome khol");
+  });
+
+  it("falls back to macOS dictation dialog when whisper is not installed", async () => {
+    const listener = new VoiceListener(async (cmd, args) => {
+      if (cmd === "which") {
+        const ok = args[0] === "osascript";
+        return { code: ok ? 0 : 1, stdout: ok ? "/usr/bin/osascript" : "", stderr: "" };
+      }
+      if (cmd === "osascript") {
+        return { code: 0, stdout: "volume 40% kar", stderr: "" };
+      }
+      return { code: 1, stdout: "", stderr: "" };
+    });
+
+    const result = await listener.listenOnce();
+    assert.equal(result.mode, "dictation");
+    assert.equal(result.text, "volume 40% kar");
+  });
+
+  it("returns unavailable when no voice tools exist", async () => {
+    const listener = new VoiceListener(async () => ({ code: 1, stdout: "", stderr: "" }));
+    const result = await listener.listenOnce();
+    assert.equal(result.mode, "unavailable");
+    assert.equal(result.text, "");
+  });
+});
+
+describe("showMacosConfirmDialog", () => {
+  it("returns true only when user clicks Allow", async () => {
+    const allowed = await showMacosConfirmDialog(
+      async () => ({ code: 0, stdout: "button returned:Allow", stderr: "" }),
+      'Run "ls"?'
+    );
+    const cancelled = await showMacosConfirmDialog(
+      async () => ({ code: 1, stdout: "", stderr: "User canceled." }),
+      'Run "rm"?'
+    );
+    assert.equal(allowed, true);
+    assert.equal(cancelled, false);
+  });
+});

@@ -1,0 +1,12 @@
+{
+  "version": "1.0",
+  "project": "Wednesday",
+  "skills": [
+    {
+      "name": "rtk-token-optimization",
+      "path": "./skills/rtk-token-optimization/SKILL.md",
+      "enabled": true,
+      "notes": "Audited 2026-12-15: rtk binary not on PATH; native concise CLI fallback active."
+    }
+  ]
+}

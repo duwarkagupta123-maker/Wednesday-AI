@@ -1,0 +1,27 @@
+{
+  "name": "wednesday",
+  "version": "0.1.0",
+  "description": "Wednesday engineering project scaffold with SOLID, OOPS, accessibility, and automated quality gates",
+  "type": "module",
+  "main": "src/index.mjs",
+  "bin": {
+    "wednesday": "./src/cli.mjs",
+    "wed": "./src/cli.mjs"
+  },
+  "scripts": {
+    "start": "node src/cli.mjs",
+    "jarvis": "node src/cli.mjs --jarvis",
+    "jarvis:setup": "node scripts/setup-jarvis.mjs",
+    "app:build": "node scripts/build-app.mjs",
+    "mcp": "node src/mcp/server.mjs",
+    "test": "node --test tests/**/*.test.mjs",
+    "lint": "node scripts/lint.mjs",
+    "typecheck": "node scripts/typecheck.mjs",
+    "security": "node scripts/security-check.mjs",
+    "scaffold:check": "node scripts/validate-scaffold.mjs",
+    "validate": "npm run lint && npm run typecheck && npm run security && npm test && npm run scaffold:check"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

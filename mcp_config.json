@@ -1,0 +1,33 @@
+{
+  "$schema": "https://modelcontextprotocol.io/schema/mcp_config.json",
+  "mcpServers": {
+    "wednesday": {
+      "command": "node",
+      "args": [
+        "/Users/duwarakagupta/Downloads/Wednesday/src/mcp/server.mjs"
+      ],
+      "note": "Wednesday zero-dependency MCP server exposing macOS & Screen actions."
+    },
+    "filesystem-wednesday": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "/Users/duwarakagupta/Downloads/Wednesday"
+      ],
+      "disabled": true,
+      "note": "Audited 2026-12-15: Built-in Antigravity file tools are already active. Enable only if an external MCP client needs scoped filesystem access."
+    },
+    "git-wednesday": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-git",
+        "--repository",
+        "/Users/duwarakagupta/Downloads/Wednesday"
+      ],
+      "disabled": true,
+      "note": "Optional git MCP server. Disabled by default until npm/network packages are explicitly installed."
+    }
+  }
+}
