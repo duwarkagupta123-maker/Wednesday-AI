@@ -821,11 +821,11 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
       if afterWake.isEmpty {
         self.isVoiceBusy = true
         self.isManualOrbActive = true
-        self.orbController.apply(state: "listening", text: "Yes?")
+        self.orbController.apply(state: "listening", text: "Go ahead...")
         DispatchQueue.global(qos: .userInitiated).async {
           let sayTask = Process()
           sayTask.launchPath = "/usr/bin/say"
-          sayTask.arguments = ["Yes?"]
+          sayTask.arguments = ["-v", "Rishi", "-r", "182", "Yes, go ahead."]
           self.activeSayProcess = sayTask
           try? sayTask.run()
           sayTask.waitUntilExit()
@@ -1015,13 +1015,27 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   }
 
   private func speakAndShow(_ replyText: String, allowFollowUp: Bool) {
+    let spoken = replyText
+      .replacingOccurrences(of: "`", with: "")
+      .replacingOccurrences(of: "*", with: "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+
     DispatchQueue.main.async {
-      self.orbController.apply(state: "speaking", text: replyText)
+      self.orbController.apply(state: "speaking", text: spoken)
     }
 
+    let voiceName = ProcessInfo.processInfo.environment["WEDNESDAY_VOICE"] ?? "Rishi"
+    let neuralVoice = ProcessInfo.processInfo.environment["WEDNESDAY_NEURAL_VOICE"] ?? "en-IN-PrabhatNeural"
+    let escapedSpoken = spoken.replacingOccurrences(of: "'", with: "'\\''")
+    let tmpMp3 = "/tmp/wednesday-say-\(Int(Date().timeIntervalSince1970 * 1000)).mp3"
+
     let sayTask = Process()
-    sayTask.launchPath = "/usr/bin/say"
-    sayTask.arguments = [replyText]
+    sayTask.launchPath = "/bin/zsh"
+    let cmd = "if command -v edge-tts >/dev/null 2>&1 && edge-tts --voice '\(neuralVoice)' --text '\(escapedSpoken)' --write-media '\(tmpMp3)' >/dev/null 2>&1; then afplay '\(tmpMp3)'; rm -f '\(tmpMp3)'; else rm -f '\(tmpMp3)'; say -v '\(voiceName)' -r 182 '\(escapedSpoken)'; fi"
+    var env = ProcessInfo.processInfo.environment
+    env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\(NSHomeDirectory())/Library/Python/3.15/bin"
+    sayTask.environment = env
+    sayTask.arguments = ["-lc", cmd]
     self.activeSayProcess = sayTask
     try? sayTask.run()
     sayTask.waitUntilExit()

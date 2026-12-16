@@ -1,21 +1,29 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { MacosSpeaker } from "../src/voice/speaker.mjs";
+import { MacosSpeaker, formatForSpeech } from "../src/voice/speaker.mjs";
 import { VoiceListener } from "../src/voice/listener.mjs";
 import { detectVoiceCapabilities } from "../src/voice/voice-capabilities.mjs";
 import { showMacosConfirmDialog } from "../src/voice/popup.mjs";
 
 describe("MacosSpeaker", () => {
-  it("invokes macOS 'say' with optional voice", async () => {
+  it("invokes macOS 'say' with natural voice, rate, and cleaned text", async () => {
     /** @type {{ cmd: string, args: readonly string[] }[]} */
     const calls = [];
-    const speaker = new MacosSpeaker(async (cmd, args) => {
-      calls.push({ cmd, args });
-      return { code: 0, stdout: "", stderr: "" };
-    }, "Samantha");
+    const speaker = new MacosSpeaker(
+      async (cmd, args) => {
+        if (cmd === "which") {
+          return { code: 1, stdout: "", stderr: "" };
+        }
+        calls.push({ cmd, args });
+        return { code: 0, stdout: "", stderr: "" };
+      },
+      "Rishi",
+      "182"
+    );
 
-    assert.equal(await speaker.speak("Hello Wednesday"), true);
-    assert.deepEqual(calls[0], { cmd: "say", args: ["-v", "Samantha", "Hello Wednesday"] });
+    assert.equal(formatForSpeech("Hello **Wednesday** `test`"), "Hello Wednesday test");
+    assert.equal(await speaker.speak("Hello **Wednesday**"), true);
+    assert.deepEqual(calls[0], { cmd: "say", args: ["-v", "Rishi", "-r", "182", "Hello Wednesday"] });
     assert.equal(await speaker.speak("   "), false);
   });
 });
