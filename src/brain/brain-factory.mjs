@@ -34,12 +34,12 @@ export function createBrain(providerName = process.env["WEDNESDAY_BRAIN"] ?? "lo
   }
 
   if (normalized === "ollama") {
-    return new OllamaBrain(options);
+    return new OllamaBrain({ ...options, useRouter: options.useRouter ?? true });
   }
 
   if (normalized === "hybrid") {
     const hasGeminiKey = Boolean((options.apiKey ?? process.env["GEMINI_API_KEY"] ?? "").trim());
-    const ollamaFallback = new FallbackBrain(new OllamaBrain(options), local);
+    const ollamaFallback = new FallbackBrain(new OllamaBrain({ ...options, useRouter: options.useRouter ?? true }), local);
     if (hasGeminiKey) {
       return new FallbackBrain(new GeminiBrain(options), ollamaFallback);
     }

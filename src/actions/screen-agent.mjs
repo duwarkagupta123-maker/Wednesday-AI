@@ -5,56 +5,29 @@
  */
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
+import { HybridVisionProvider } from "../vision/vision-provider.mjs";
 
 const MAX_STEPS = 4;
 
 /**
- * Ask Gemini Vision for the next single GUI action given the current screen and goal.
+ * Ask the active VisionProvider (Ollama Vision or Gemini Vision fallback) for the next GUI action.
+ * @param {HybridVisionProvider} vision
  * @param {string} pngPath
  * @param {string} goal
  * @param {readonly string[]} history
- * @param {typeof fetch} fetchFn
- * @param {string} apiKey
  * @returns {Promise<{ done: boolean, summary?: string, action?: string, params?: Record<string, unknown> }>}
  */
-async function planNextScreenStep(pngPath, goal, history, fetchFn, apiKey) {
-  const base64 = readFileSync(pngPath).toString("base64");
-  const model = (process.env["WEDNESDAY_GEMINI_MODEL"] ?? "gemini-2.0-flash").trim();
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-
+async function planNextScreenStep(vision, pngPath, goal, history) {
   const prompt = [
     `Goal: ${goal}`,
     `Previous steps: ${history.length > 0 ? history.join(" -> ") : "none"}`,
-    "Available actions: open_app(app), open_url(url), click_at(x,y), type_text(text), press_key(key), scroll_screen(direction).",
+    "Available actions: open_app(app), open_url(url), click_at(x,y), move_pointer(x,y), left_click(x,y), right_click(x,y), double_click(x,y), type_text(text), press_key(key), scroll_screen(direction), locate_screen_element(description), interact_with_screen(description).",
     'Return ONLY JSON: either {"done": true, "summary": "..."} or {"done": false, "action": "<name>", "params": {...}}.'
   ].join("\n");
 
-  const response = await fetchFn(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-    body: JSON.stringify({
-      contents: [
-        {
-          role: "user",
-          parts: [
-            { text: prompt },
-            { inlineData: { mimeType: "image/png", data: base64 } }
-          ]
-        }
-      ],
-      generationConfig: { temperature: 0.1, responseMimeType: "application/json" }
-    }),
-    signal: AbortSignal.timeout(15_000)
-  });
-
-  if (!response.ok) {
-    throw new Error(`Screen planner failed with status ${response.status}`);
-  }
-  /** @type {{ candidates?: { content?: { parts?: { text?: string }[] } }[] }} */
-  const payload = await response.json();
-  const raw = payload.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ?? "";
-  return JSON.parse(raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, ""));
+  const { text } = await vision.analyze({ pngPath, prompt, json: true });
+  return JSON.parse(text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, ""));
 }
 
 /**
@@ -77,12 +50,15 @@ export function createScreenAgentAction(options = {}) {
       }
 
       const apiKey = (process.env["GEMINI_API_KEY"] ?? "").trim();
-      if (!apiKey) {
+      const preferLocal = !apiKey || process.env["WEDNESDAY_VISION_PROVIDER"] === "ollama";
+      if (!apiKey && process.env["WEDNESDAY_VISION_PROVIDER"] !== "ollama") {
         return {
           ok: false,
-          message: "screen_task requires GEMINI_API_KEY for visual screen planning."
+          message: "screen_task requires GEMINI_API_KEY or an Ollama vision model for visual screen planning."
         };
       }
+
+      const vision = new HybridVisionProvider({ fetchFn, apiKey, preferLocal });
 
       /** @type {string[]} */
       const history = [];
@@ -95,7 +71,7 @@ export function createScreenAgentAction(options = {}) {
             return { ok: false, message: cap.stderr || "Screen capture failed." };
           }
 
-          const plan = await planNextScreenStep(pngPath, goal, history, fetchFn, apiKey);
+          const plan = await planNextScreenStep(vision, pngPath, goal, history);
           if (plan.done) {
             return { ok: true, message: plan.summary || `Completed: ${goal}`, data: { history } };
           }

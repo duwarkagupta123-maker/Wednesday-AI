@@ -5,7 +5,8 @@
  */
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
+import { HybridVisionProvider } from "../vision/vision-provider.mjs";
 
 /** @type {Readonly<Record<string, number>>} */
 const KEY_CODES = Object.freeze({
@@ -91,45 +92,54 @@ function buildKeyScript(combo) {
 }
 
 /**
- * Analyze a PNG screenshot via Gemini Vision if GEMINI_API_KEY is available.
- * @param {string} pngPath
- * @param {string} question
- * @param {typeof fetch} fetchFn
- * @param {string} apiKey
- * @returns {Promise<string>}
+ * Validate non-negative finite screen coordinates against reasonable display bounds.
+ * @param {unknown} rawX
+ * @param {unknown} rawY
+ * @returns {{ x: number, y: number } | null}
  */
-async function analyzeScreenWithGemini(pngPath, question, fetchFn, apiKey) {
-  const base64 = readFileSync(pngPath).toString("base64");
-  const model = (process.env["WEDNESDAY_GEMINI_MODEL"] ?? "gemini-2.0-flash").trim();
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
-
-  const response = await fetchFn(endpoint, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-goog-api-key": apiKey
-    },
-    body: JSON.stringify({
-      contents: [
-        {
-          role: "user",
-          parts: [
-            { text: `${question} Answer concisely in 1-2 sentences.` },
-            { inlineData: { mimeType: "image/png", data: base64 } }
-          ]
-        }
-      ],
-      generationConfig: { temperature: 0.2, maxOutputTokens: 150 }
-    }),
-    signal: AbortSignal.timeout(15_000)
-  });
-
-  if (!response.ok) {
-    throw new Error(`Vision API failed with status ${response.status}`);
+function validateCoords(rawX, rawY) {
+  const x = Number(rawX);
+  const y = Number(rawY);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > 16_384 || y > 16_384) {
+    return null;
   }
-  /** @type {{ candidates?: { content?: { parts?: { text?: string }[] } }[] }} */
-  const payload = await response.json();
-  return payload.candidates?.[0]?.content?.parts?.[0]?.text?.trim() ?? "";
+  return { x: Math.round(x), y: Math.round(y) };
+}
+
+/**
+ * Locate a UI element by title/description in the frontmost app using macOS Accessibility API.
+ * @param {string} description
+ * @param {import("../core/types.mjs").CommandRunner} runCommand
+ * @returns {Promise<{ x: number, y: number, name: string, source: "accessibility" } | null>}
+ */
+async function locateViaAccessibility(description, runCommand) {
+  const safe = escapeAppleScript(description.toLowerCase());
+  const script = [
+    'tell application "System Events"',
+    "  set frontApp to first application process whose frontmost is true",
+    "  tell frontApp",
+    "    try",
+    `      set matchedElems to (entire contents of front window whose (name contains "${safe}" or description contains "${safe}" or title contains "${safe}"))`,
+    "      if (count of matchedElems) > 0 then",
+    "        set el to item 1 of matchedElems",
+    "        set pos to position of el",
+    "        set sz to size of el",
+    "        set cx to (item 1 of pos) + ((item 1 of sz) / 2)",
+    "        set cy to (item 2 of pos) + ((item 2 of sz) / 2)",
+    '        return (cx as string) & "," & (cy as string)',
+    "      end if",
+    "    end try",
+    "  end tell",
+    "end tell"
+  ].join("\n");
+
+  const out = await runCommand("osascript", ["-e", script]);
+  if (out.code !== 0 || !out.stdout.includes(",")) {
+    return null;
+  }
+  const [rawX, rawY] = out.stdout.trim().split(",");
+  const coords = validateCoords(rawX, rawY);
+  return coords ? { ...coords, name: description, source: "accessibility" } : null;
 }
 
 /**
@@ -139,6 +149,7 @@ async function analyzeScreenWithGemini(pngPath, question, fetchFn, apiKey) {
  */
 export function createScreenActions(options = {}) {
   const fetchFn = options.fetchFn ?? fetch;
+  const vision = new HybridVisionProvider({ fetchFn });
 
   return [
     {
@@ -253,11 +264,17 @@ export function createScreenActions(options = {}) {
             return { ok: false, message: cap.stderr || "Screen capture failed." };
           }
 
-          const apiKey = (process.env["GEMINI_API_KEY"] ?? "").trim();
-          if (apiKey && existsSync(pngPath)) {
-            const description = await analyzeScreenWithGemini(pngPath, question, fetchFn, apiKey);
-            if (description) {
-              return { ok: true, message: description };
+          if (existsSync(pngPath)) {
+            try {
+              const { text, provider } = await vision.analyze({
+                pngPath,
+                prompt: `${question} Answer concisely in 1-2 sentences.`
+              });
+              if (text) {
+                return { ok: true, message: text, data: { provider } };
+              }
+            } catch {
+              // Fall back to frontmost application metadata when no vision provider is available.
             }
           }
 
@@ -268,13 +285,213 @@ export function createScreenActions(options = {}) {
           const appName = winOut.code === 0 && winOut.stdout ? winOut.stdout : "your screen";
           return {
             ok: true,
-            message: `Currently focused on ${appName}. Add GEMINI_API_KEY for full visual screen reading.`
+            message: `Currently focused on ${appName}. Add GEMINI_API_KEY or an Ollama vision model for full visual screen reading.`
           };
         } finally {
           if (existsSync(pngPath)) {
             rmSync(pngPath, { force: true });
           }
         }
+      }
+    },
+    {
+      name: "move_pointer",
+      description: "Move the macOS mouse pointer smoothly to (x, y).",
+      riskLevel: "safe",
+      async execute(params, ctx) {
+        const pt = validateCoords(params["x"], params["y"]);
+        if (!pt) {
+          return { ok: false, message: "Coordinates x and y must be valid non-negative screen coordinates." };
+        }
+        const swiftCode = [
+          "import CoreGraphics",
+          `let pt = CGPoint(x: ${pt.x}, y: ${pt.y})`,
+          "CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)"
+        ].join("\n");
+        const out = await ctx.runCommand("swift", ["-e", swiftCode]);
+        return fromCommand(out, `Moved pointer to (${pt.x}, ${pt.y}).`, pt);
+      }
+    },
+    {
+      name: "left_click",
+      description: "Left click at screen coordinates (x, y).",
+      riskLevel: "moderate",
+      async execute(params, ctx) {
+        return ctx.executeIntent({ action: "click_at", params: { ...params, button: "left" } });
+      }
+    },
+    {
+      name: "right_click",
+      description: "Right click (context click) at screen coordinates (x, y).",
+      riskLevel: "moderate",
+      async execute(params, ctx) {
+        return ctx.executeIntent({ action: "click_at", params: { ...params, button: "right" } });
+      }
+    },
+    {
+      name: "double_click",
+      description: "Double click at screen coordinates (x, y).",
+      riskLevel: "moderate",
+      async execute(params, ctx) {
+        const pt = validateCoords(params["x"], params["y"]);
+        if (!pt) {
+          return { ok: false, message: "Coordinates x and y must be valid non-negative screen coordinates." };
+        }
+        const swiftCode = [
+          "import CoreGraphics",
+          `let pt = CGPoint(x: ${pt.x}, y: ${pt.y})`,
+          "for clickCount in 1...2 {",
+          "  let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left)",
+          "  down?.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))",
+          "  down?.post(tap: .cghidEventTap)",
+          "  let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)",
+          "  up?.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))",
+          "  up?.post(tap: .cghidEventTap)",
+          "}"
+        ].join("\n");
+        const out = await ctx.runCommand("swift", ["-e", swiftCode]);
+        return fromCommand(out, `Double-clicked at (${pt.x}, ${pt.y}).`, pt);
+      }
+    },
+    {
+      name: "drag_and_drop",
+      description: "Drag from (startX, startY) and drop at (endX, endY).",
+      riskLevel: "moderate",
+      async execute(params, ctx) {
+        const start = validateCoords(params["startX"], params["startY"]);
+        const end = validateCoords(params["endX"], params["endY"]);
+        if (!start || !end) {
+          return { ok: false, message: "startX, startY, endX, and endY must be valid screen coordinates." };
+        }
+        const swiftCode = [
+          "import CoreGraphics",
+          `let p1 = CGPoint(x: ${start.x}, y: ${start.y})`,
+          `let p2 = CGPoint(x: ${end.x}, y: ${end.y})`,
+          "CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left)?.post(tap: .cghidEventTap)",
+          "CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: p2, mouseButton: .left)?.post(tap: .cghidEventTap)",
+          "CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left)?.post(tap: .cghidEventTap)"
+        ].join("\n");
+        const out = await ctx.runCommand("swift", ["-e", swiftCode]);
+        return fromCommand(out, `Dragged from (${start.x}, ${start.y}) to (${end.x}, ${end.y}).`);
+      }
+    },
+    {
+      name: "scroll_at",
+      description: "Move pointer to (x, y) and scroll in a direction.",
+      riskLevel: "safe",
+      async execute(params, ctx) {
+        const pt = validateCoords(params["x"], params["y"]);
+        if (!pt) {
+          return { ok: false, message: "Coordinates x and y must be valid screen coordinates." };
+        }
+        await ctx.executeIntent({ action: "move_pointer", params: pt });
+        return ctx.executeIntent({
+          action: "scroll_screen",
+          params: { direction: params["direction"] ?? "down", amount: params["amount"] ?? 5 }
+        });
+      }
+    },
+    {
+      name: "mouse_position",
+      description: "Get the current macOS cursor coordinates (x, y).",
+      riskLevel: "safe",
+      async execute(_params, ctx) {
+        const swiftCode = [
+          "import CoreGraphics",
+          "if let loc = CGEvent(source: nil)?.location {",
+          '  print("\\(Int(loc.x)),\\(Int(loc.y))")',
+          "}"
+        ].join("\n");
+        const out = await ctx.runCommand("swift", ["-e", swiftCode]);
+        return fromCommand(out, `Mouse position: ${out.stdout.trim()}`, { position: out.stdout.trim() });
+      }
+    },
+    {
+      name: "screenshot_display",
+      description: "Capture display dimensions and Retina scale metadata.",
+      riskLevel: "safe",
+      async execute(_params, ctx) {
+        const swiftCode = [
+          "import AppKit",
+          "if let scr = NSScreen.main {",
+          '  print("\\(Int(scr.frame.width))x\\(Int(scr.frame.height))@\\(scr.backingScaleFactor)x")',
+          "}"
+        ].join("\n");
+        const out = await ctx.runCommand("swift", ["-e", swiftCode]);
+        return fromCommand(out, `Display: ${out.stdout.trim()}`, { display: out.stdout.trim() });
+      }
+    },
+    {
+      name: "locate_screen_element",
+      description: "Locate a UI element on screen via macOS Accessibility API first, then Vision fallback.",
+      riskLevel: "safe",
+      async execute(params, ctx) {
+        const description = typeof params["description"] === "string" ? params["description"].trim() : "";
+        if (!description) {
+          return { ok: false, message: "Missing 'description' parameter." };
+        }
+
+        const axHit = await locateViaAccessibility(description, ctx.runCommand);
+        if (axHit) {
+          return {
+            ok: true,
+            message: `Located '${description}' at (${axHit.x}, ${axHit.y}) via Accessibility.`,
+            data: axHit
+          };
+        }
+
+        const pngPath = join(tmpdir(), `wednesday-locate-${Date.now()}.png`);
+        try {
+          const cap = await ctx.runCommand("screencapture", ["-x", pngPath]);
+          if (cap.code !== 0 || !existsSync(pngPath)) {
+            return { ok: false, message: cap.stderr || "Screen capture failed." };
+          }
+          const { text, provider } = await vision.analyze({
+            pngPath,
+            json: true,
+            prompt: `Locate the UI element "${description}". Return JSON: {"found": true, "x": <number>, "y": <number>} or {"found": false}.`
+          });
+          const parsed = JSON.parse(text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, ""));
+          const coords = parsed.found ? validateCoords(parsed.x, parsed.y) : null;
+          if (!coords) {
+            return { ok: false, message: `Could not locate '${description}' on screen.` };
+          }
+          return {
+            ok: true,
+            message: `Located '${description}' at (${coords.x}, ${coords.y}) via ${provider}.`,
+            data: { ...coords, name: description, source: provider }
+          };
+        } catch (err) {
+          return {
+            ok: false,
+            message: err instanceof Error ? err.message : `Unable to locate '${description}'.`
+          };
+        } finally {
+          if (existsSync(pngPath)) {
+            rmSync(pngPath, { force: true });
+          }
+        }
+      }
+    },
+    {
+      name: "interact_with_screen",
+      description: "Locate a UI element by description and click it safely.",
+      riskLevel: "moderate",
+      async execute(params, ctx) {
+        const description = typeof params["description"] === "string" ? params["description"].trim() : "";
+        if (!description) {
+          return { ok: false, message: "Missing 'description' parameter." };
+        }
+        const located = await ctx.executeIntent({ action: "locate_screen_element", params: { description } });
+        if (!located.ok || !located.data || typeof located.data !== "object") {
+          return located;
+        }
+        const data = /** @type {{ x?: number, y?: number }} */ (located.data);
+        const coords = validateCoords(data.x, data.y);
+        if (!coords) {
+          return { ok: false, message: `Located '${description}' without valid coordinates.` };
+        }
+        return ctx.executeIntent({ action: "left_click", params: coords });
       }
     }
   ];

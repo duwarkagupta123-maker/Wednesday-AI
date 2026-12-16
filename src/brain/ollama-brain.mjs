@@ -4,22 +4,24 @@
  * @module brain/ollama-brain
  */
 import { buildSystemPrompt, parseBrainJsonResponse } from "./prompt-builder.mjs";
+import { ModelConfiguration } from "./model-config.mjs";
+import { ModelFallbackManager, OllamaModelManager } from "./ollama-model-manager.mjs";
 
-const DEFAULT_BASE_URL = "http://localhost:11434";
 const DEFAULT_MODEL = "llama3.2";
-const DEFAULT_TIMEOUT_MS = 20_000;
 
 /**
- * BrainProvider backed by a local Ollama server.
+ * BrainProvider backed by a local Ollama server with optional multi-model routing.
  */
 export class OllamaBrain {
   name = "ollama";
-  /** @type {string} */
-  #baseUrl;
-  /** @type {string} */
-  #model;
-  /** @type {typeof fetch} */
-  #fetchFn;
+  /** @type {OllamaModelManager} */
+  manager;
+  /** @type {ModelFallbackManager} */
+  #fallbackManager;
+  /** @type {string | undefined} */
+  #explicitModel;
+  /** @type {boolean} */
+  #useRouter;
   /** @type {readonly { name: string, description: string }[]} */
   #actions;
   /** @type {() => string} */
@@ -29,55 +31,57 @@ export class OllamaBrain {
    * @param {{
    *   baseUrl?: string,
    *   model?: string,
+   *   useRouter?: boolean,
    *   fetchFn?: typeof fetch,
    *   actions?: readonly { name: string, description: string }[],
-   *   getMemoryContext?: () => string
+   *   getMemoryContext?: () => string,
+   *   modelConfig?: ModelConfiguration
    * }} [options]
    */
   constructor(options = {}) {
-    const rawUrl = (options.baseUrl ?? process.env["WEDNESDAY_OLLAMA_URL"] ?? DEFAULT_BASE_URL).trim();
-    this.#baseUrl = rawUrl.replace(/\/+$/, "");
-    this.#model = (options.model ?? process.env["WEDNESDAY_OLLAMA_MODEL"] ?? DEFAULT_MODEL).trim();
-    this.#fetchFn = options.fetchFn ?? fetch;
+    const config = options.modelConfig ?? new ModelConfiguration({ baseUrl: options.baseUrl });
+    this.manager = new OllamaModelManager({ config, fetchFn: options.fetchFn });
+    this.#fallbackManager = new ModelFallbackManager(this.manager);
+    this.#explicitModel = (options.model ?? process.env["WEDNESDAY_OLLAMA_MODEL"])?.trim() || undefined;
+    this.#useRouter = options.useRouter ?? false;
     this.#actions = options.actions ?? [];
     this.#getMemoryContext = options.getMemoryContext ?? (() => "");
   }
 
   /**
-   * Parse user input using local Ollama.
+   * Parse user input using local Ollama (with multi-model routing when enabled).
    * @param {string} input
+   * @param {{ onToken?: (chunk: string) => void }} [callOptions]
    * @returns {Promise<readonly import("../core/types.mjs").ActionIntent[]>}
    */
-  async parse(input) {
+  async parse(input, callOptions = {}) {
     const clean = input.trim();
     if (!clean) {
       return [];
     }
 
-    const response = await this.#fetchFn(`${this.#baseUrl}/api/chat`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        model: this.#model,
-        stream: false,
-        format: "json",
-        keep_alive: "10m",
-        options: { temperature: 0.2, num_predict: 120 },
-        messages: [
-          { role: "system", content: buildSystemPrompt(this.#actions, this.#getMemoryContext()) },
-          { role: "user", content: clean }
-        ]
-      }),
-      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS)
-    });
+    const messages = [
+      { role: "system", content: buildSystemPrompt(this.#actions, this.#getMemoryContext()) },
+      { role: "user", content: clean }
+    ];
 
-    if (!response.ok) {
-      throw new Error(`Ollama request failed with status ${response.status}.`);
+    if (this.#useRouter) {
+      const result = await this.#fallbackManager.executeWithFallback({
+        input: clean,
+        messages,
+        explicitModel: this.#explicitModel,
+        onToken: callOptions.onToken
+      });
+      return parseBrainJsonResponse(result.text, clean);
     }
 
-    /** @type {{ message?: { content?: string } }} */
-    const payload = await response.json();
-    const text = payload.message?.content ?? "";
+    const spec = this.manager.config.roles.fast;
+    const text = await this.manager.chat({
+      model: this.#explicitModel ?? DEFAULT_MODEL,
+      messages,
+      spec,
+      onToken: callOptions.onToken
+    });
     return parseBrainJsonResponse(text, clean);
   }
 }
