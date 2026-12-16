@@ -3,6 +3,9 @@
  * @module actions/media-actions
  */
 
+import { homedir } from "node:os";
+import { join } from "node:path";
+
 const GENERIC_QUERIES = new Set([
   "",
   "something",
@@ -13,6 +16,19 @@ const GENERIC_QUERIES = new Set([
   "anything",
   "a song",
   "some music"
+]);
+
+const NEXT_TRACK_QUERIES = new Set([
+  "some other song",
+  "other song",
+  "another song",
+  "next song",
+  "next track",
+  "next",
+  "change song",
+  "change the song",
+  "agla gaana",
+  "dusra gaana"
 ]);
 
 /**
@@ -61,6 +77,34 @@ async function findTopYoutubeVideoId(query, fetchFn) {
 }
 
 /**
+ * Resolve the top Spotify track URI (`spotify:track:<id>`) for a query via web search.
+ * Returns null when offline or no track ID is found.
+ * @param {string} query
+ * @param {typeof fetch} fetchFn
+ * @returns {Promise<string | null>}
+ */
+async function findTopSpotifyTrackUri(query, fetchFn) {
+  const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:open.spotify.com/track ${query}`)}`;
+  try {
+    const res = await fetchFn(searchUrl, {
+      headers: {
+        "User-Agent":
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+      },
+      signal: AbortSignal.timeout(4500)
+    });
+    if (!res.ok) {
+      return null;
+    }
+    const html = await res.text();
+    const match = html.match(/open\.spotify\.com\/track\/([A-Za-z0-9]{22})/);
+    return match?.[1] ? `spotify:track:${match[1]}` : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Create Spotify, YouTube, and media-control ActionHandlers.
  * @param {{ fetchFn?: typeof fetch }} [options]
  * @returns {readonly import("../core/types.mjs").ActionHandler[]}
@@ -75,7 +119,21 @@ export function createMediaActions(options = {}) {
       riskLevel: "safe",
       async execute(params, ctx) {
         const query = pickQuery(params, ["query", "song", "track", "artist", "topic", "text"]);
-        if (GENERIC_QUERIES.has(query.toLowerCase())) {
+        const lowerQuery = query.toLowerCase();
+
+        if (NEXT_TRACK_QUERIES.has(lowerQuery)) {
+          const openOut = await ctx.runCommand("open", ["-a", "Spotify"]);
+          if (openOut.code !== 0) {
+            return { ok: false, message: openOut.stderr || "Spotify is not installed." };
+          }
+          await ctx.runCommand("osascript", [
+            "-e",
+            'tell application "Spotify"\n  next track\n  play\nend tell'
+          ]);
+          return { ok: true, message: "Playing next song on Spotify." };
+        }
+
+        if (GENERIC_QUERIES.has(lowerQuery)) {
           const openOut = await ctx.runCommand("open", ["-a", "Spotify"]);
           if (openOut.code !== 0) {
             return { ok: false, message: openOut.stderr || "Spotify is not installed." };
@@ -87,6 +145,21 @@ export function createMediaActions(options = {}) {
           return { ok: true, message: "Playing Spotify." };
         }
 
+        const trackUri = await findTopSpotifyTrackUri(query, fetchFn);
+        if (trackUri) {
+          const openOut = await ctx.runCommand("open", ["-a", "Spotify"]);
+          if (openOut.code === 0) {
+            const safeUri = trackUri.replace(/"/g, "");
+            const playOut = await ctx.runCommand("osascript", [
+              "-e",
+              `tell application "Spotify" to play track "${safeUri}"`
+            ]);
+            if (playOut.code === 0) {
+              return { ok: true, message: `Playing ${query} on Spotify.`, data: { uri: trackUri } };
+            }
+          }
+        }
+
         const uri = `spotify:search:${encodeURIComponent(query)}`;
         const out = await ctx.runCommand("open", [uri]);
         if (out.code !== 0) {
@@ -94,7 +167,17 @@ export function createMediaActions(options = {}) {
         }
         await ctx.runCommand("osascript", [
           "-e",
-          'tell application "Spotify" to activate\ndelay 1.2\ntry\n  tell application "System Events" to tell process "Spotify" to click (first button of front window whose description contains "Play")\nend try'
+          [
+            'tell application "Spotify" to activate',
+            "delay 1.4",
+            'tell application "System Events" to tell process "Spotify"',
+            "  try",
+            '    click (first button of front window whose description contains "Play")',
+            "  on error",
+            "    key code 36",
+            "  end try",
+            "end tell"
+          ].join("\n")
         ]);
         return { ok: true, message: `Playing ${query} on Spotify.`, data: { uri } };
       }
@@ -106,6 +189,20 @@ export function createMediaActions(options = {}) {
       async execute(params, ctx) {
         const query = pickQuery(params, ["query", "topic", "video", "song", "text"]);
         if (!query || GENERIC_QUERIES.has(query.toLowerCase())) {
+          const home = homedir();
+          const ytCandidates = [
+            "YouTube",
+            join(home, "Applications", "YouTube.app"),
+            join(home, "Applications", "Chrome Apps.localized", "YouTube.app"),
+            join(home, "Applications", "Brave Browser Apps.localized", "YouTube.app"),
+            join(home, "Applications", "Edge Apps.localized", "YouTube.app")
+          ];
+          for (const candidate of ytCandidates) {
+            const appOut = await ctx.runCommand("open", ["-a", candidate]);
+            if (appOut.code === 0) {
+              return { ok: true, message: "Opened YouTube.", data: { app: candidate } };
+            }
+          }
           const out = await ctx.runCommand("open", ["https://www.youtube.com"]);
           if (out.code !== 0) {
             return { ok: false, message: out.stderr || "Unable to open YouTube." };

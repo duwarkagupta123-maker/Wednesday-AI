@@ -168,16 +168,36 @@ final class WakeWordDetector {
   private var isListening = false
   private var isEngineRunning = false
   private var onWakeHandler: ((String) -> Void)?
+  private var onSpeechInterruptHandler: (() -> Void)?
+  private var interruptOnAnySpeech = false
+  private var echoWords: Set<String> = []
+  private var didEmitInterrupt = false
   private let wakeWords: [String]
-  private let vadThreshold: Float = 0.015
+  private let vadThreshold: Float = 0.0025
+  private let preRollLock = NSLock()
+  private var preRollBuffers: [AVAudioPCMBuffer] = []
+  private let maxPreRollBuffers = 24
 
   init(wakeWords: [String] = ["hey wednesday", "ok wednesday", "okay wednesday", "wednesday", "hey jarvis", "jarvis"]) {
     self.wakeWords = wakeWords
   }
 
-  func start(onWake: @escaping (String) -> Void) {
+  func start(
+    interruptOnAnySpeech: Bool = false,
+    echoText: String = "",
+    onSpeechInterrupt: (() -> Void)? = nil,
+    onWake: @escaping (String) -> Void
+  ) {
     stop()
-    onWakeHandler = onWake
+    self.interruptOnAnySpeech = interruptOnAnySpeech
+    self.echoWords = Set(
+      echoText.lowercased()
+        .components(separatedBy: CharacterSet.alphanumerics.inverted)
+        .filter { !$0.isEmpty }
+    )
+    self.onSpeechInterruptHandler = onSpeechInterrupt
+    self.onWakeHandler = onWake
+    self.didEmitInterrupt = false
     isListening = true
 
     SFSpeechRecognizer.requestAuthorization { [weak self] status in
@@ -197,6 +217,9 @@ final class WakeWordDetector {
     vadIdleTimer?.invalidate()
     vadIdleTimer = nil
     pendingInlineCommand = ""
+    preRollLock.lock()
+    preRollBuffers.removeAll()
+    preRollLock.unlock()
     cleanupAudio()
   }
 
@@ -223,7 +246,16 @@ final class WakeWordDetector {
     inputNode.removeTap(onBus: 0)
     inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
       guard let self = self, self.isListening else { return }
-      self.request?.append(buffer)
+      if let activeReq = self.request {
+        activeReq.append(buffer)
+      } else if let copy = self.copyBuffer(buffer) {
+        self.preRollLock.lock()
+        self.preRollBuffers.append(copy)
+        if self.preRollBuffers.count > self.maxPreRollBuffers {
+          self.preRollBuffers.removeFirst(self.preRollBuffers.count - self.maxPreRollBuffers)
+        }
+        self.preRollLock.unlock()
+      }
       if self.bufferRMS(buffer) >= self.vadThreshold {
         DispatchQueue.main.async {
           self.onSpeechActivityDetected()
@@ -271,6 +303,21 @@ final class WakeWordDetector {
     task = nil
   }
 
+  private func copyBuffer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+    guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else {
+      return nil
+    }
+    copy.frameLength = buffer.frameLength
+    let channels = Int(buffer.format.channelCount)
+    if let src = buffer.floatChannelData, let dst = copy.floatChannelData {
+      let bytes = Int(buffer.frameLength) * MemoryLayout<Float>.size
+      for ch in 0..<channels {
+        memcpy(dst[ch], src[ch], bytes)
+      }
+    }
+    return copy
+  }
+
   private func beginRecognitionTask() {
     guard isListening, let recognizer = recognizer, recognizer.isAvailable else { return }
     guard ensureAudioEngineRunning() else { return }
@@ -278,8 +325,12 @@ final class WakeWordDetector {
 
     let req = SFSpeechAudioBufferRecognitionRequest()
     req.shouldReportPartialResults = true
-    if #available(macOS 13.0, *), recognizer.supportsOnDeviceRecognition {
-      req.requiresOnDeviceRecognition = true
+    self.preRollLock.lock()
+    let buffered = self.preRollBuffers
+    self.preRollBuffers.removeAll()
+    self.preRollLock.unlock()
+    for buf in buffered {
+      req.append(buf)
     }
     self.request = req
     resetVadIdleTimer()
@@ -295,7 +346,36 @@ final class WakeWordDetector {
         guard let self = self, self.isListening else { return }
         if let result = result {
           let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
-          if let command = self.matchWakeWord(in: text) {
+          if self.interruptOnAnySpeech {
+            if let interruptCmd = self.matchAnyNonEchoInterrupt(in: text) {
+              if !self.didEmitInterrupt {
+                self.didEmitInterrupt = true
+                self.onSpeechInterruptHandler?()
+              }
+              let stopOnlyWords: Set<String> = ["stop", "wait", "ruko", "bas", "cancel", "quiet", "shut up"]
+              if stopOnlyWords.contains(interruptCmd.lowercased()) {
+                let cb = self.onWakeHandler
+                self.stop()
+                cb?("")
+                return
+              }
+              self.pendingInlineCommand = interruptCmd
+              if result.isFinal {
+                let cb = self.onWakeHandler
+                self.stop()
+                cb?(interruptCmd)
+                return
+              }
+              self.inlineDebounceTimer?.invalidate()
+              self.inlineDebounceTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: false) { [weak self] _ in
+                guard let self = self, self.isListening else { return }
+                let finalCmd = self.pendingInlineCommand
+                let cb = self.onWakeHandler
+                self.stop()
+                cb?(finalCmd)
+              }
+            }
+          } else if let command = self.matchWakeWord(in: text) {
             if command.isEmpty && self.pendingInlineCommand.isEmpty {
               let cb = self.onWakeHandler
               self.stop()
@@ -328,6 +408,22 @@ final class WakeWordDetector {
         }
       }
     }
+  }
+
+  private func matchAnyNonEchoInterrupt(in transcript: String) -> String? {
+    let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    let tokens = trimmed.lowercased()
+      .components(separatedBy: CharacterSet.alphanumerics.inverted)
+      .filter { !$0.isEmpty }
+    let alwaysInterrupt: Set<String> = ["stop", "wait", "ruko", "bas", "cancel", "jarvis"]
+    let hasStopWord = tokens.contains { alwaysInterrupt.contains($0) }
+    let nonEchoTokens = tokens.filter { !echoWords.contains($0) }
+    guard hasStopWord || !nonEchoTokens.isEmpty else { return nil }
+    if let wakeCmd = matchWakeWord(in: trimmed) {
+      return wakeCmd
+    }
+    return trimmed
   }
 
   private func matchWakeWord(in transcript: String) -> String? {
@@ -1000,16 +1096,14 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   @objc func triggerVoiceCommand() {
     wakeDetector.stop()
     bargeInDetector.stop()
-    if isVoiceBusy && activeSayProcess != nil {
+    if isVoiceBusy {
       isInterrupted = true
+      activeProcess?.terminate()
+      activeProcess = nil
       activeSayProcess?.terminate()
       activeSayProcess = nil
       pausePlayingMedia()
       listenLiveAndRun()
-      return
-    }
-    if isVoiceBusy {
-      cancelCurrentActivity()
       return
     }
     pausePlayingMedia()
@@ -1189,6 +1283,16 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     return nil
   }
 
+  private func muteSpeakingForInterrupt() {
+    DispatchQueue.main.async {
+      guard self.isVoiceBusy else { return }
+      self.isInterrupted = true
+      self.activeSayProcess?.terminate()
+      self.activeSayProcess = nil
+      self.orbController.apply(state: "listening", text: "Listening...")
+    }
+  }
+
   private func interruptSpeakingAndListen(inlineCommand: String) {
     DispatchQueue.main.async {
       guard self.isVoiceBusy else { return }
@@ -1216,9 +1320,16 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     isInterrupted = false
     DispatchQueue.main.async {
       self.orbController.apply(state: "speaking", text: spoken)
-      self.bargeInDetector.start { [weak self] afterWake in
-        self?.interruptSpeakingAndListen(inlineCommand: afterWake)
-      }
+      self.bargeInDetector.start(
+        interruptOnAnySpeech: true,
+        echoText: spoken,
+        onSpeechInterrupt: { [weak self] in
+          self?.muteSpeakingForInterrupt()
+        },
+        onWake: { [weak self] afterWake in
+          self?.interruptSpeakingAndListen(inlineCommand: afterWake)
+        }
+      )
     }
 
     let voiceName = ProcessInfo.processInfo.environment["WEDNESDAY_VOICE"] ?? "Rishi"

@@ -152,6 +152,14 @@ const INTENT_RULES = [
     })
   },
   {
+    pattern: /^(?:play|chala(?:o)?)\s+(.+)$/i,
+    build: (m, rawText) => ({
+      action: "play_spotify",
+      params: { query: (m[1] ?? "").trim() },
+      rawText
+    })
+  },
+  {
     pattern: /^(?:say|bol|speak)\s+(.+)$/i,
     build: (m, rawText) => ({ action: "say", params: { text: (m[1] ?? "").trim() }, rawText })
   },

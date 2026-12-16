@@ -3,6 +3,7 @@
  * Uses injectable CommandRunner (DIP) and validates all untrusted inputs.
  * @module actions/macos-actions
  */
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -131,6 +132,22 @@ export function createMacosActions() {
         const out = await ctx.runCommand("open", ["-a", appName]);
         if (out.code === 0) {
           return { ok: true, message: `Opened ${appName}.`, data: { app: appName } };
+        }
+        const home = homedir();
+        const pwaCandidates = [
+          join(home, "Applications", `${appName}.app`),
+          join(home, "Applications", "Chrome Apps.localized", `${appName}.app`),
+          join(home, "Applications", "Brave Browser Apps.localized", `${appName}.app`),
+          join(home, "Applications", "Edge Apps.localized", `${appName}.app`)
+        ];
+        for (const candidate of pwaCandidates) {
+          if (!existsSync(candidate)) {
+            continue;
+          }
+          const pwaOut = await ctx.runCommand("open", ["-a", candidate]);
+          if (pwaOut.code === 0) {
+            return { ok: true, message: `Opened ${appName}.`, data: { app: candidate } };
+          }
         }
         const fallbackSite = SITE_ALIASES[appName.toLowerCase()];
         if (fallbackSite) {

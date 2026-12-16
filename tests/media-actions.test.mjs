@@ -36,12 +36,44 @@ describe("MediaActions", () => {
     assert.deepEqual(calls[1], { cmd: "osascript", args: ["-e", 'tell application "Spotify" to play'] });
   });
 
-  it("opens Spotify search URI for specific song/artist queries", async () => {
-    const { assistant, calls } = createMediaHarness();
+  it("opens Spotify search URI for specific song/artist queries when offline", async () => {
+    /** @type {typeof fetch} */
+    const mockFetch = async () => {
+      throw new Error("Offline");
+    };
+    const { assistant, calls } = createMediaHarness(mockFetch);
     const res = await assistant.handleInput("play kesariya on spotify");
 
     assert.equal(res[0]?.ok, true);
     assert.deepEqual(calls[0], { cmd: "open", args: ["spotify:search:kesariya"] });
+  });
+
+  it("plays resolved Spotify track URI directly when search finds track", async () => {
+    /** @type {typeof fetch} */
+    const mockFetch = async () =>
+      new Response('<a href="https://open.spotify.com/track/6VBhH7CyP56BXjp8VsDFPZ">Kesariya</a>', {
+        status: 200
+      });
+    const { assistant, calls } = createMediaHarness(mockFetch);
+    const res = await assistant.handleInput("play kesariya");
+
+    assert.equal(res[0]?.ok, true);
+    assert.equal(res[0]?.message, "Playing kesariya on Spotify.");
+    assert.deepEqual(calls[0], { cmd: "open", args: ["-a", "Spotify"] });
+    assert.deepEqual(calls[1], {
+      cmd: "osascript",
+      args: ["-e", 'tell application "Spotify" to play track "spotify:track:6VBhH7CyP56BXjp8VsDFPZ"']
+    });
+  });
+
+  it("skips to next song on 'play some other song'", async () => {
+    const { assistant, calls } = createMediaHarness();
+    const res = await assistant.handleInput("play some other song");
+
+    assert.equal(res[0]?.ok, true);
+    assert.equal(res[0]?.message, "Playing next song on Spotify.");
+    assert.deepEqual(calls[0], { cmd: "open", args: ["-a", "Spotify"] });
+    assert.match(calls[1]?.args[1] ?? "", /next track/);
   });
 
   it("collapses 'open yt and play a video on <topic>' and auto-plays top YouTube video", async () => {
