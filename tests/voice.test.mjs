@@ -44,25 +44,65 @@ describe("detectVoiceCapabilities", () => {
 });
 
 describe("VoiceListener", () => {
-  it("uses whisper-cli when rec and whisper-cli are available", async () => {
-    const listener = new VoiceListener(async (cmd, args) => {
-      if (cmd === "which") {
-        const bin = args[0] ?? "";
-        const ok = bin === "rec" || bin === "whisper-cli";
-        return { code: ok ? 0 : 1, stdout: ok ? `/opt/homebrew/bin/${bin}` : "", stderr: "" };
-      }
-      if (cmd === "rec") {
-        return { code: 0, stdout: "", stderr: "" };
-      }
-      if (cmd === "whisper-cli") {
-        return { code: 0, stdout: "chrome khol", stderr: "" };
-      }
-      return { code: 1, stdout: "", stderr: "" };
-    }, 3);
+  it("uses adaptive SoX VAD silence args (1.05s trailing silence) and whisper-cli", async () => {
+    /** @type {readonly string[]} */
+    let recArgs = [];
+    const listener = new VoiceListener(
+      async (cmd, args) => {
+        if (cmd === "which") {
+          const bin = args[0] ?? "";
+          const ok = bin === "rec" || bin === "whisper-cli";
+          return { code: ok ? 0 : 1, stdout: ok ? `/opt/homebrew/bin/${bin}` : "", stderr: "" };
+        }
+        if (cmd === "rec") {
+          recArgs = args;
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (cmd === "whisper-cli") {
+          return { code: 0, stdout: "Hey Wednesday, open Chrome, pause, actually open YouTube.", stderr: "" };
+        }
+        return { code: 1, stdout: "", stderr: "" };
+      },
+      { trailingSilenceMs: 1050, maxRecordSeconds: 30, minSpeechMs: 250, vadThreshold: "2%" }
+    );
 
     const result = await listener.listenOnce();
     assert.equal(result.mode, "whisper");
-    assert.equal(result.text, "chrome khol");
+    assert.match(result.text, /open YouTube/);
+    assert.ok(recArgs.includes("silence"));
+    assert.ok(recArgs.includes("1.05"));
+    assert.ok(recArgs.includes("30"));
+  });
+
+  it("handles microphone permission denial and ignores bracketed background noise", async () => {
+    const deniedListener = new VoiceListener(async (cmd, args) => {
+      if (cmd === "which") {
+        const bin = args[0] ?? "";
+        return { code: bin === "rec" || bin === "whisper-cli" ? 0 : 1, stdout: "/opt/homebrew/bin/" + bin, stderr: "" };
+      }
+      if (cmd === "rec") {
+        return { code: 1, stdout: "", stderr: "Microphone permission denied" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    });
+
+    const denied = await deniedListener.listenOnce();
+    assert.equal(denied.mode, "permission_denied");
+    assert.match(denied.error ?? "", /Microphone access denied/i);
+
+    const noiseListener = new VoiceListener(async (cmd, args) => {
+      if (cmd === "which") {
+        const bin = args[0] ?? "";
+        return { code: bin === "rec" || bin === "whisper-cli" ? 0 : 1, stdout: "/opt/homebrew/bin/" + bin, stderr: "" };
+      }
+      if (cmd === "whisper-cli") {
+        return { code: 0, stdout: "[BLANK_AUDIO]", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    });
+
+    const noise = await noiseListener.listenOnce();
+    assert.equal(noise.text, "");
   });
 
   it("falls back to macOS dictation dialog when whisper is not installed", async () => {

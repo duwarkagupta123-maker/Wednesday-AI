@@ -19,6 +19,9 @@ function createMediaHarness(mockFetch) {
     safetyGuard: new SafetyGuard(async () => true),
     runCommand: async (cmd, args) => {
       calls.push({ cmd, args });
+      if (cmd === "osascript" && args[1]?.includes("player state as string")) {
+        return { code: 0, stdout: "playing|Kesariya", stderr: "" };
+      }
       return { code: 0, stdout: "ok", stderr: "" };
     }
   });
@@ -36,16 +39,50 @@ describe("MediaActions", () => {
     assert.deepEqual(calls[1], { cmd: "osascript", args: ["-e", 'tell application "Spotify" to play'] });
   });
 
-  it("opens Spotify search URI for specific song/artist queries when offline", async () => {
+  it("returns truthful failure instead of false success when Spotify search opens without playback", async () => {
     /** @type {typeof fetch} */
     const mockFetch = async () => {
       throw new Error("Offline");
     };
-    const { assistant, calls } = createMediaHarness(mockFetch);
+    const registry = new ActionRegistry();
+    for (const h of createMediaActions({ fetchFn: mockFetch })) {
+      registry.register(h);
+    }
+    const assistant = new WednesdayAssistant({
+      brain: new LocalRuleBrain(),
+      registry,
+      safetyGuard: new SafetyGuard(async () => true),
+      runCommand: async (cmd, args) => {
+        if (cmd === "osascript" && args[1]?.includes("player state as string")) {
+          return { code: 0, stdout: "paused|", stderr: "" };
+        }
+        return { code: 0, stdout: "ok", stderr: "" };
+      }
+    });
     const res = await assistant.handleInput("play kesariya on spotify");
 
-    assert.equal(res[0]?.ok, true);
-    assert.deepEqual(calls[0], { cmd: "open", args: ["spotify:search:kesariya"] });
+    assert.equal(res[0]?.ok, false);
+    assert.match(res[0]?.message ?? "", /playback did not start/i);
+  });
+
+  it("extracts artists and genres ('Play Arijit Singh.', 'Play some lofi music.', 'Play the next song.')", async () => {
+    /** @type {typeof fetch} */
+    const mockFetch = async () =>
+      new Response('<a href="https://open.spotify.com/artist/4YRxDV8wJFPHPTeXepOstw">Arijit Singh</a>', {
+        status: 200
+      });
+    const { assistant, calls } = createMediaHarness(mockFetch);
+
+    const artist = await assistant.handleInput("Play Arijit Singh.");
+    assert.equal(artist[0]?.ok, true);
+    assert.equal(calls[1]?.args[1], 'tell application "Spotify" to play track "spotify:artist:4YRxDV8wJFPHPTeXepOstw"');
+
+    const genre = await assistant.handleInput("Play some lofi music.");
+    assert.equal(genre[0]?.ok, true);
+
+    const next = await assistant.handleInput("Play the next song.");
+    assert.equal(next[0]?.ok, true);
+    assert.match(next[0]?.message ?? "", /Playing next song on Spotify/i);
   });
 
   it("plays resolved Spotify track URI directly when search finds track", async () => {
@@ -58,7 +95,7 @@ describe("MediaActions", () => {
     const res = await assistant.handleInput("play kesariya");
 
     assert.equal(res[0]?.ok, true);
-    assert.equal(res[0]?.message, "Playing kesariya on Spotify.");
+    assert.match(res[0]?.message ?? "", /Playing Kesariya on Spotify\./);
     assert.deepEqual(calls[0], { cmd: "open", args: ["-a", "Spotify"] });
     assert.deepEqual(calls[1], {
       cmd: "osascript",
@@ -71,7 +108,7 @@ describe("MediaActions", () => {
     const res = await assistant.handleInput("play some other song");
 
     assert.equal(res[0]?.ok, true);
-    assert.equal(res[0]?.message, "Playing next song on Spotify.");
+    assert.match(res[0]?.message ?? "", /Playing next song on Spotify/);
     assert.deepEqual(calls[0], { cmd: "open", args: ["-a", "Spotify"] });
     assert.match(calls[1]?.args[1] ?? "", /next track/);
   });
@@ -103,7 +140,7 @@ describe("MediaActions", () => {
     const res = await assistant.handleInput("youtube par lofi beats chalao");
 
     assert.equal(res[0]?.ok, true);
-    assert.equal(res[0]?.message, "Searched lofi beats on YouTube.");
+    assert.equal(res[0]?.message, "Opened YouTube search results for 'lofi beats' (autoplay not confirmed).");
     assert.deepEqual(calls[0], {
       cmd: "open",
       args: ["https://www.youtube.com/results?search_query=lofi%20beats"]

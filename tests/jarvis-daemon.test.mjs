@@ -102,4 +102,26 @@ describe("JarvisDaemon", () => {
     assert.equal(executed.length, 0);
     assert.equal(spoken.length, 0);
   });
+
+  it("ignores Wednesday's own spoken echo during follow-up window and recovers from TTS failure", async () => {
+    const { daemon } = makeDaemon(true);
+    const first = await daemon.processTranscript("Hey Wednesday, chrome khol");
+    assert.equal(first.triggered, true);
+    assert.ok(first.timings && first.timings.orchestrateMs >= 0);
+
+    // Self-echo of Wednesday's spoken reply must not re-trigger during follow-up window
+    const echo = await daemon.processTranscript("Opened Google Chrome.");
+    assert.equal(echo.triggered, false);
+
+    // TTS failure must not crash command execution
+    const failingTtsDaemon = new JarvisDaemon({
+      assistant: { handleInput: async () => [{ ok: true, message: "Done." }] },
+      listener: { listenOnce: async () => ({ text: "", mode: "whisper" }) },
+      speaker: { speak: async () => { throw new Error("TTS offline"); } },
+      runCommand: async () => ({ code: 0, stdout: "", stderr: "" })
+    });
+    const recovered = await failingTtsDaemon.processTranscript("Jarvis, volume 50");
+    assert.equal(recovered.triggered, true);
+    assert.equal(recovered.results[0]?.ok, true);
+  });
 });

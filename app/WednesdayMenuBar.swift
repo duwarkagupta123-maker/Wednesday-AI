@@ -367,7 +367,8 @@ final class WakeWordDetector {
                 return
               }
               self.inlineDebounceTimer?.invalidate()
-              self.inlineDebounceTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { [weak self] _ in
+              let vadDelay = max(0.9, min(3.0, (Double(ProcessInfo.processInfo.environment["WEDNESDAY_VAD_SILENCE_MS"] ?? "") ?? 1050.0) / 1000.0))
+              self.inlineDebounceTimer = Timer.scheduledTimer(withTimeInterval: vadDelay, repeats: false) { [weak self] _ in
                 guard let self = self, self.isListening else { return }
                 let finalCmd = self.pendingInlineCommand
                 let cb = self.onWakeHandler
@@ -391,7 +392,8 @@ final class WakeWordDetector {
                 return
               }
               self.inlineDebounceTimer?.invalidate()
-              self.inlineDebounceTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { [weak self] _ in
+              let vadDelay = max(0.9, min(3.0, (Double(ProcessInfo.processInfo.environment["WEDNESDAY_VAD_SILENCE_MS"] ?? "") ?? 1050.0) / 1000.0))
+              self.inlineDebounceTimer = Timer.scheduledTimer(withTimeInterval: vadDelay, repeats: false) { [weak self] _ in
                 guard let self = self, self.isListening else { return }
                 let finalCmd = self.pendingInlineCommand
                 let cb = self.onWakeHandler
@@ -1358,9 +1360,10 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     commandBar.hide()
     orbController.apply(state: "listening", text: "Listening...")
 
+    let vadEndSeconds = max(0.9, min(3.0, (Double(ProcessInfo.processInfo.environment["WEDNESDAY_VAD_SILENCE_MS"] ?? "") ?? 1050.0) / 1000.0))
     speechListener.start(
       initialIdleSeconds: 5.0,
-      endOfSpeechSeconds: 0.55,
+      endOfSpeechSeconds: vadEndSeconds,
       onPartial: { [weak self] partial in
         self?.orbController.apply(state: "listening", text: partial)
       },

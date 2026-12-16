@@ -20,7 +20,7 @@ const DEFAULT_WAKE_WORDS = Object.freeze([
 ]);
 
 const SELF_ECHO_PATTERN = /^(?:yes|yes,?\s*sir|samajh\s+nahi\s+aaya|you|thank\s+you)\.?$/i;
-const DEFAULT_FOLLOW_UP_MS = 5000;
+const DEFAULT_FOLLOW_UP_MS = 8000;
 
 /**
  * Convert a wake phrase into a regex that tolerates punctuation/whitespace between words.
@@ -83,6 +83,8 @@ export class JarvisDaemon {
   #running = false;
   /** @type {number} */
   #armedUntil = 0;
+  /** @type {string} */
+  #lastSpokenText = "";
 
   /**
    * @param {{
@@ -113,7 +115,30 @@ export class JarvisDaemon {
     this.#wakeWords = wakeWords;
     this.#notifyOrb = orbNotifier;
     this.#nowMs = nowMs;
-    this.#followUpMs = followUpMs;
+    const envFollowUp = Number(process.env["WEDNESDAY_FOLLOW_UP_MS"]);
+    this.#followUpMs =
+      followUpMs !== DEFAULT_FOLLOW_UP_MS
+        ? followUpMs
+        : Number.isFinite(envFollowUp) && envFollowUp >= 1000
+          ? envFollowUp
+          : followUpMs;
+  }
+
+  /**
+   * Detect whether a transcript is an echo of Wednesday's own most recent spoken output.
+   * @param {string} transcript
+   * @returns {boolean}
+   */
+  #isSelfEcho(transcript) {
+    if (SELF_ECHO_PATTERN.test(transcript)) {
+      return true;
+    }
+    if (!this.#lastSpokenText) {
+      return false;
+    }
+    const cleanTranscript = transcript.toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
+    const cleanSpoken = this.#lastSpokenText.toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
+    return Boolean(cleanTranscript && cleanSpoken && cleanSpoken.includes(cleanTranscript));
   }
 
   /**
@@ -135,7 +160,7 @@ export class JarvisDaemon {
   /**
    * Process a single transcribed phrase: check wake word (or armed follow-up), execute, and speak reply.
    * @param {string} transcript
-   * @returns {Promise<{ triggered: boolean, results: readonly import("../core/types.mjs").ActionResult[] }>}
+   * @returns {Promise<{ triggered: boolean, results: readonly import("../core/types.mjs").ActionResult[], timings?: { orchestrateMs: number, ttsMs: number } }>}
    */
   async processTranscript(transcript) {
     const clean = transcript.trim();
@@ -152,31 +177,44 @@ export class JarvisDaemon {
       if (!isArmed) {
         return { triggered: false, results: [] };
       }
-      if (SELF_ECHO_PATTERN.test(clean)) {
+      if (this.#isSelfEcho(clean)) {
         return { triggered: false, results: [] };
       }
       command = clean;
     } else if (!command) {
       this.#armedUntil = this.#nowMs() + this.#followUpMs;
       this.#notifyOrb("listening", "Listening...");
+      this.#lastSpokenText = "Yes?";
       await this.#speaker.speak("Yes?");
-      await new Promise((r) => setTimeout(r, 250));
       return { triggered: true, results: [] };
     }
 
     this.#notifyOrb("thinking", command);
+    const orchStart = performance.now();
     const results = await this.#assistant.handleInput(command);
+    const orchestrateMs = Math.round(performance.now() - orchStart);
+
     const toSpeak = results
       .filter((r) => !(r.data && typeof r.data === "object" && "spoken" in r.data && r.data.spoken === true))
       .map((r) => r.message)
       .join(". ");
+
+    let ttsMs = 0;
     if (toSpeak) {
       this.#notifyOrb("speaking", toSpeak);
-      await this.#speaker.speak(toSpeak);
+      this.#lastSpokenText = toSpeak;
+      const ttsStart = performance.now();
+      try {
+        await this.#speaker.speak(toSpeak);
+      } catch {
+        // Never fail command completion if TTS fails.
+      }
+      ttsMs = Math.round(performance.now() - ttsStart);
     }
+
     this.#armedUntil = this.#nowMs() + this.#followUpMs;
-    this.#notifyOrb("listening", "Listening (5s)...");
-    return { triggered: true, results };
+    this.#notifyOrb("listening", "Listening (follow-up)...");
+    return { triggered: true, results, timings: { orchestrateMs, ttsMs } };
   }
 
   /**
@@ -197,6 +235,12 @@ export class JarvisDaemon {
       const heard = await this.#listener.listenOnce();
       if (!this.#running) {
         continue;
+      }
+      if (heard.mode === "permission_denied") {
+        log(`[ERR] ${heard.error ?? "Microphone permission denied."}`);
+        this.#notifyOrb("idle", "");
+        this.stop();
+        break;
       }
       if (!heard.text) {
         if (this.#nowMs() >= this.#armedUntil) {

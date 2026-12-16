@@ -152,10 +152,10 @@ const INTENT_RULES = [
     })
   },
   {
-    pattern: /^(?:play|chala(?:o)?)\s+(.+)$/i,
+    pattern: /(?:play|chala(?:o)?)\s+(.+)$/i,
     build: (m, rawText) => ({
       action: "play_spotify",
-      params: { query: (m[1] ?? "").trim() },
+      params: { query: (m[1] ?? "").replace(/^(?:some|a|the)\s+/i, "").trim() },
       rawText
     })
   },
