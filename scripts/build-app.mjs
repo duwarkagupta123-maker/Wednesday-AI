@@ -63,6 +63,8 @@ export function buildWednesdayApp(outputRoot = projectRoot) {
       "-framework",
       "Cocoa",
       "-framework",
+      "SceneKit",
+      "-framework",
       "Speech",
       "-framework",
       "AVFoundation",

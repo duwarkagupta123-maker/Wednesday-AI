@@ -3,6 +3,7 @@ import Carbon
 import Cocoa
 import Foundation
 import QuartzCore
+import SceneKit
 import Speech
 
 private struct OrbStatePayload: Decodable {
@@ -152,80 +153,165 @@ final class LiveSpeechListener {
 }
 
 final class LiquidHorizonOrbView: NSView {
-  private let orbSize: CGFloat
-  private let sphereLayer = CAGradientLayer()
-  private let horizonGlowLayer = CAGradientLayer()
-  private let horizonMask = CAGradientLayer()
-  private let rimLayer = CAGradientLayer()
+  private let scnView: SCNView
+  private let dropNode: SCNNode
+  private let coreNode: SCNNode
+  private let dropMaterial: SCNMaterial
+  private let coreMaterial: SCNMaterial
   private var animTimer: Timer?
-  private var phase: CGFloat = 0
-  private var speed: CGFloat = 0.08
-  private var baseCenterY: CGFloat = 0.45
+  private var elapsed: Float = 0
+  private var targetAmp: Float = 0.14
+  private var currentAmp: Float = 0.14
+  private var targetSpeed: Float = 1.6
+  private var currentSpeed: Float = 1.6
+  private var targetWobble: Float = 0.055
+  private var currentWobble: Float = 0.055
 
   override init(frame: NSRect) {
-    self.orbSize = frame.width
+    scnView = SCNView(frame: NSRect(origin: .zero, size: frame.size))
+    scnView.autoresizingMask = [.width, .height]
+    scnView.backgroundColor = .clear
+    scnView.antialiasingMode = .multisampling4X
+    scnView.isPlaying = true
+    scnView.rendersContinuously = true
+
+    let scene = SCNScene()
+    scnView.scene = scene
+
+    let cameraNode = SCNNode()
+    cameraNode.camera = SCNCamera()
+    cameraNode.camera?.fieldOfView = 38
+    cameraNode.position = SCNVector3(0, 0, 3.9)
+    scene.rootNode.addChildNode(cameraNode)
+
+    let keyLight = SCNNode()
+    keyLight.light = SCNLight()
+    keyLight.light?.type = .directional
+    keyLight.light?.intensity = 1400
+    keyLight.position = SCNVector3(-2.5, 3.5, 4.0)
+    keyLight.look(at: SCNVector3(0, 0, 0))
+    scene.rootNode.addChildNode(keyLight)
+
+    // Outer flexible rich-glass water-drop shell
+    let dropGeo = SCNSphere(radius: 1.0)
+    dropGeo.segmentCount = 110
+    dropMaterial = SCNMaterial()
+    dropMaterial.lightingModel = .physicallyBased
+    dropMaterial.diffuse.contents = NSColor(calibratedRed: 0.04, green: 0.06, blue: 0.12, alpha: 0.88)
+    dropMaterial.metalness.contents = 0.18
+    dropMaterial.roughness.contents = 0.05
+    dropMaterial.clearCoat.contents = 1.0
+    dropMaterial.clearCoatRoughness.contents = 0.03
+    dropMaterial.transparencyMode = .aOne
+    dropMaterial.blendMode = .alpha
+    dropMaterial.writesToDepthBuffer = true
+
+    let geometryShader = """
+    uniform float u_time;
+    uniform float u_wobble;
+
+    vec3 p = _geometry.position.xyz;
+    float d1 = sin(p.x * 2.3 + u_time * 1.7) * cos(p.y * 2.0 - u_time * 1.3);
+    float d2 = sin(p.y * 3.1 + p.z * 2.5 + u_time * 2.2) * 0.5;
+    float disp = (d1 + d2) * u_wobble;
+
+    _geometry.position.xyz += _geometry.normal * disp;
+    """
+
+    let surfaceShader = """
+    uniform float u_time;
+    uniform float u_amp;
+    uniform vec3 u_colorA;
+    uniform vec3 u_colorB;
+
+    vec3 pos = _surface.position;
+    vec3 N = normalize(_surface.normal);
+    vec3 V = normalize(_surface.view);
+    float ndv = max(dot(N, V), 0.0);
+    float fresnel = pow(1.0 - ndv, 2.2);
+
+    float wave1 = sin(pos.x * 3.2 + u_time * 1.6) * cos(pos.z * 2.4 - u_time * 1.1);
+    float wave2 = sin(pos.x * 5.2 - u_time * 2.3) * 0.42;
+    float horizon = (wave1 + wave2) * u_amp - 0.05;
+
+    float dist1 = abs(pos.y - horizon);
+    float dist2 = abs(pos.y + horizon * 0.65 - 0.12);
+    float ribbon1 = exp(-dist1 * 9.5);
+    float ribbon2 = exp(-dist2 * 7.0) * 0.75;
+    float softAura = exp(-dist1 * 2.8);
+
+    float mixT = clamp(pos.x * 0.5 + 0.5 + sin(u_time * 0.7) * 0.2, 0.0, 1.0);
+    vec3 chroma = mix(u_colorA, u_colorB, mixT);
+    vec3 chromaAlt = mix(u_colorB, u_colorA, mixT);
+    vec3 whiteSpec = vec3(1.0, 0.99, 0.97);
+
+    // Glossy 3D water-drop highlight on upper-left dome
+    vec3 L = normalize(vec3(-0.55, 0.75, 0.65));
+    vec3 H = normalize(L + V);
+    float spec = pow(max(dot(N, H), 0.0), 56.0);
+
+    vec3 deepBase = mix(vec3(0.03, 0.05, 0.10), chroma * 0.22, 0.45);
+    vec3 emission = deepBase
+                  + chroma * (softAura * 1.15 + fresnel * 1.45)
+                  + chromaAlt * (ribbon2 * 1.15)
+                  + whiteSpec * (ribbon1 * 1.25 + spec * 1.6);
+
+    // Rich translucent center (~0.62) -> solid glowing rim (~0.98) with soft edge feather
+    float edgeFeather = smoothstep(0.0, 0.16, ndv);
+    float glassAlpha = clamp((0.62 + fresnel * 0.36 + ribbon1 * 0.25) * edgeFeather, 0.0, 0.98);
+
+    _surface.emission = vec4(emission, 1.0);
+    _surface.diffuse = vec4(deepBase, glassAlpha);
+    _surface.transparent = vec4(1.0, 1.0, 1.0, glassAlpha);
+    """
+
+    dropMaterial.shaderModifiers = [.geometry: geometryShader, .surface: surfaceShader]
+    dropMaterial.setValue(Float(0), forKey: "u_time")
+    dropMaterial.setValue(Float(0.065), forKey: "u_wobble")
+    dropMaterial.setValue(Float(0.16), forKey: "u_amp")
+    dropMaterial.setValue(SCNVector3(0.0, 0.85, 1.0), forKey: "u_colorA")
+    dropMaterial.setValue(SCNVector3(1.0, 0.38, 0.55), forKey: "u_colorB")
+    dropGeo.materials = [dropMaterial]
+
+    dropNode = SCNNode(geometry: dropGeo)
+    scene.rootNode.addChildNode(dropNode)
+
+    // Inner suspended glowing liquid core
+    let coreGeo = SCNSphere(radius: 0.54)
+    coreGeo.segmentCount = 64
+    coreMaterial = SCNMaterial()
+    coreMaterial.lightingModel = .constant
+    coreMaterial.blendMode = .add
+    coreMaterial.writesToDepthBuffer = false
+
+    let coreShader = """
+    uniform float u_time;
+    uniform vec3 u_colorA;
+    uniform vec3 u_colorB;
+
+    vec3 N = normalize(_surface.normal);
+    vec3 V = normalize(_surface.view);
+    float ndv = max(dot(N, V), 0.0);
+    float coreGlow = pow(ndv, 1.5);
+    float t = clamp(sin(_surface.position.y * 3.2 + u_time * 1.9) * 0.5 + 0.5, 0.0, 1.0);
+    vec3 col = mix(u_colorA, u_colorB, t);
+    _surface.emission = vec4(col * coreGlow * 1.75, coreGlow * 0.95);
+    _surface.transparent = vec4(1.0, 1.0, 1.0, coreGlow * 0.9);
+    """
+    coreMaterial.shaderModifiers = [.surface: coreShader]
+    coreMaterial.setValue(Float(0), forKey: "u_time")
+    coreMaterial.setValue(SCNVector3(0.0, 0.85, 1.0), forKey: "u_colorA")
+    coreMaterial.setValue(SCNVector3(1.0, 0.38, 0.55), forKey: "u_colorB")
+    coreGeo.materials = [coreMaterial]
+
+    coreNode = SCNNode(geometry: coreGeo)
+    scene.rootNode.addChildNode(coreNode)
+
     super.init(frame: frame)
     wantsLayer = true
-
-    let root = CALayer()
-    root.frame = bounds
-    root.cornerRadius = orbSize / 2
-    root.masksToBounds = false
-    root.shadowColor = NSColor(calibratedRed: 0.35, green: 0.78, blue: 1.0, alpha: 0.65).cgColor
-    root.shadowOpacity = 0.75
-    root.shadowRadius = 24
-    root.shadowOffset = .zero
-    layer = root
-
-    let clip = CALayer()
-    clip.frame = bounds
-    clip.cornerRadius = orbSize / 2
-    clip.masksToBounds = true
-    root.addSublayer(clip)
-
-    sphereLayer.frame = bounds
-    sphereLayer.type = .radial
-    sphereLayer.startPoint = CGPoint(x: 0.5, y: 0.68)
-    sphereLayer.endPoint = CGPoint(x: 1.0, y: 1.0)
-    sphereLayer.colors = [
-      NSColor(calibratedRed: 0.16, green: 0.20, blue: 0.28, alpha: 0.94).cgColor,
-      NSColor(calibratedRed: 0.05, green: 0.07, blue: 0.11, alpha: 0.98).cgColor,
-      NSColor(calibratedRed: 0.02, green: 0.02, blue: 0.04, alpha: 1.0).cgColor
-    ]
-    clip.addSublayer(sphereLayer)
-
-    horizonGlowLayer.frame = bounds
-    horizonGlowLayer.startPoint = CGPoint(x: 0.0, y: 0.5)
-    horizonGlowLayer.endPoint = CGPoint(x: 1.0, y: 0.5)
-    horizonGlowLayer.colors = [
-      NSColor(calibratedRed: 1.0, green: 0.58, blue: 0.32, alpha: 0.95).cgColor,
-      NSColor(calibratedRed: 1.0, green: 0.97, blue: 0.94, alpha: 1.0).cgColor,
-      NSColor(calibratedRed: 0.28, green: 0.82, blue: 1.0, alpha: 0.95).cgColor
-    ]
-
-    horizonMask.frame = bounds
-    horizonMask.startPoint = CGPoint(x: 0.5, y: 0.0)
-    horizonMask.endPoint = CGPoint(x: 0.5, y: 1.0)
-    horizonMask.colors = [
-      NSColor.clear.cgColor,
-      NSColor.white.withAlphaComponent(0.35).cgColor,
-      NSColor.white.cgColor,
-      NSColor.white.withAlphaComponent(0.25).cgColor,
-      NSColor.clear.cgColor
-    ]
-    horizonMask.locations = [0.05, 0.28, 0.46, 0.62, 0.82]
-    horizonGlowLayer.mask = horizonMask
-    clip.addSublayer(horizonGlowLayer)
-
-    rimLayer.frame = bounds
-    rimLayer.colors = [
-      NSColor.white.withAlphaComponent(0.28).cgColor,
-      NSColor.clear.cgColor,
-      NSColor(calibratedRed: 0.45, green: 0.82, blue: 1.0, alpha: 0.16).cgColor
-    ]
-    rimLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
-    rimLayer.endPoint = CGPoint(x: 0.5, y: 0.0)
-    clip.addSublayer(rimLayer)
+    layer = CALayer()
+    layer?.backgroundColor = NSColor.clear.cgColor
+    addSubview(scnView)
   }
 
   required init?(coder: NSCoder) {
@@ -236,54 +322,55 @@ final class LiquidHorizonOrbView: NSView {
     stopAnimating()
     switch state {
     case "speaking":
-      speed = 0.16
-      baseCenterY = 0.48
-      layer?.shadowColor = NSColor(calibratedRed: 0.32, green: 0.86, blue: 1.0, alpha: 0.85).cgColor
-      horizonGlowLayer.colors = [
-        NSColor(calibratedRed: 0.25, green: 0.88, blue: 1.0, alpha: 0.95).cgColor,
-        NSColor.white.cgColor,
-        NSColor(calibratedRed: 1.0, green: 0.55, blue: 0.35, alpha: 0.95).cgColor
-      ]
+      targetAmp = 0.26
+      targetSpeed = 2.5
+      targetWobble = 0.105
+      setColors(SCNVector3(0.22, 0.90, 1.0), SCNVector3(1.0, 0.48, 0.38))
     case "thinking":
-      speed = 0.22
-      baseCenterY = 0.46
-      layer?.shadowColor = NSColor(calibratedRed: 0.62, green: 0.48, blue: 1.0, alpha: 0.85).cgColor
-      horizonGlowLayer.colors = [
-        NSColor(calibratedRed: 0.58, green: 0.45, blue: 1.0, alpha: 0.95).cgColor,
-        NSColor.white.cgColor,
-        NSColor(calibratedRed: 0.25, green: 0.86, blue: 1.0, alpha: 0.95).cgColor
-      ]
+      targetAmp = 0.18
+      targetSpeed = 3.1
+      targetWobble = 0.075
+      setColors(SCNVector3(0.58, 0.44, 1.0), SCNVector3(0.24, 0.90, 1.0))
     default:
-      speed = 0.08
-      baseCenterY = 0.44
-      layer?.shadowColor = NSColor(calibratedRed: 1.0, green: 0.68, blue: 0.42, alpha: 0.7).cgColor
-      horizonGlowLayer.colors = [
-        NSColor(calibratedRed: 1.0, green: 0.58, blue: 0.32, alpha: 0.92).cgColor,
-        NSColor(calibratedRed: 1.0, green: 0.97, blue: 0.94, alpha: 0.98).cgColor,
-        NSColor(calibratedRed: 0.28, green: 0.82, blue: 1.0, alpha: 0.92).cgColor
-      ]
+      targetAmp = 0.13
+      targetSpeed = 1.4
+      targetWobble = 0.052
+      setColors(SCNVector3(0.32, 0.86, 1.0), SCNVector3(1.0, 0.64, 0.36))
     }
 
     if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+      dropMaterial.setValue(Float(0.02), forKey: "u_wobble")
       return
     }
 
-    animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+    animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
       guard let self = self else { return }
-      self.phase += self.speed
-      let shift = sin(self.phase) * 0.06
-      let c = self.baseCenterY + shift
-      CATransaction.begin()
-      CATransaction.setDisableActions(true)
-      self.horizonMask.locations = [
-        0.04,
-        NSNumber(value: Double(c - 0.16)),
-        NSNumber(value: Double(c)),
-        NSNumber(value: Double(c + 0.14)),
-        0.86
-      ]
-      CATransaction.commit()
+      self.currentAmp += (self.targetAmp - self.currentAmp) * 0.1
+      self.currentSpeed += (self.targetSpeed - self.currentSpeed) * 0.1
+      self.currentWobble += (self.targetWobble - self.currentWobble) * 0.1
+      self.elapsed += self.currentSpeed * (1.0 / 60.0)
+
+      self.dropMaterial.setValue(self.elapsed, forKey: "u_time")
+      self.dropMaterial.setValue(self.currentAmp, forKey: "u_amp")
+      self.dropMaterial.setValue(self.currentWobble, forKey: "u_wobble")
+      self.coreMaterial.setValue(self.elapsed, forKey: "u_time")
+
+      self.dropNode.eulerAngles.y = CGFloat(sin(self.elapsed * 0.35) * 0.25)
+      self.coreNode.position = SCNVector3(
+        sin(self.elapsed * 0.9) * 0.04,
+        cos(self.elapsed * 1.1) * 0.04,
+        0
+      )
+      let corePulse = 0.92 + sin(self.elapsed * 2.2) * (self.currentWobble * 1.2)
+      self.coreNode.scale = SCNVector3(corePulse, corePulse, corePulse)
     }
+  }
+
+  private func setColors(_ a: SCNVector3, _ b: SCNVector3) {
+    dropMaterial.setValue(a, forKey: "u_colorA")
+    dropMaterial.setValue(b, forKey: "u_colorB")
+    coreMaterial.setValue(a, forKey: "u_colorA")
+    coreMaterial.setValue(b, forKey: "u_colorB")
   }
 
   func stopAnimating() {
@@ -322,8 +409,8 @@ final class SiriOrbWindowController {
 
     let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
 
-    let orbSize: CGFloat = 84
-    orbView = LiquidHorizonOrbView(frame: NSRect(x: (width - orbSize) / 2, y: 58, width: orbSize, height: orbSize))
+    let orbSize: CGFloat = 124
+    orbView = LiquidHorizonOrbView(frame: NSRect(x: (width - orbSize) / 2, y: 44, width: orbSize, height: orbSize))
 
     pillBg = NSVisualEffectView(frame: NSRect(x: 24, y: 12, width: width - 48, height: 30))
     pillBg.material = .hudWindow

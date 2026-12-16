@@ -57,8 +57,16 @@ const gitTrackedEnv = spawnSync("git", ["ls-files", ".env", ".env.*"], {
   encoding: "utf8"
 });
 
-if (gitTrackedEnv.status === 0 && gitTrackedEnv.stdout.trim().length > 0) {
-  findings.push(`Tracked .env file(s) detected: ${gitTrackedEnv.stdout.trim()}`);
+const trackedSecrets =
+  gitTrackedEnv.status === 0
+    ? gitTrackedEnv.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0 && line !== ".env.example")
+    : [];
+
+if (trackedSecrets.length > 0) {
+  findings.push(`Tracked .env file(s) detected: ${trackedSecrets.join(", ")}`);
 }
 
 if (findings.length > 0) {
