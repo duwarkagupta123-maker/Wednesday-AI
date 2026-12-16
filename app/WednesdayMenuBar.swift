@@ -3,8 +3,8 @@ import Carbon
 import Cocoa
 import Foundation
 import QuartzCore
-import SceneKit
 import Speech
+import WebKit
 
 private struct OrbStatePayload: Decodable {
   let state: String
@@ -448,241 +448,356 @@ final class WakeWordDetector {
   }
 }
 
-final class LiquidHorizonOrbView: NSView {
-  private let scnView: SCNView
-  private let dropNode: SCNNode
-  private let coreNode: SCNNode
-  private let dropMaterial: SCNMaterial
-  private let coreMaterial: SCNMaterial
-  private var animTimer: Timer?
-  private var elapsed: Float = 0
-  private var targetAmp: Float = 0.14
-  private var currentAmp: Float = 0.14
-  private var targetSpeed: Float = 1.6
-  private var currentSpeed: Float = 1.6
-  private var targetWobble: Float = 0.055
-  private var currentWobble: Float = 0.055
+final class AuraBlobWebView: NSView, WKNavigationDelegate {
+  private let webView: WKWebView
+  private var isLoaded = false
+  private var pendingState = "thinking"
+  private var pendingPaused = true
 
   override init(frame: NSRect) {
-    scnView = SCNView(frame: NSRect(origin: .zero, size: frame.size))
-    scnView.autoresizingMask = [.width, .height]
-    scnView.backgroundColor = .clear
-    scnView.antialiasingMode = .multisampling4X
-    scnView.isPlaying = true
-    scnView.rendersContinuously = true
-
-    let scene = SCNScene()
-    scnView.scene = scene
-
-    let cameraNode = SCNNode()
-    cameraNode.camera = SCNCamera()
-    cameraNode.camera?.fieldOfView = 38
-    cameraNode.position = SCNVector3(0, 0, 3.9)
-    scene.rootNode.addChildNode(cameraNode)
-
-    let keyLight = SCNNode()
-    keyLight.light = SCNLight()
-    keyLight.light?.type = .directional
-    keyLight.light?.intensity = 1400
-    keyLight.position = SCNVector3(-2.5, 3.5, 4.0)
-    keyLight.look(at: SCNVector3(0, 0, 0))
-    scene.rootNode.addChildNode(keyLight)
-
-    // Outer flexible rich-glass water-drop shell
-    let dropGeo = SCNSphere(radius: 1.0)
-    dropGeo.segmentCount = 110
-    dropMaterial = SCNMaterial()
-    dropMaterial.lightingModel = .physicallyBased
-    dropMaterial.diffuse.contents = NSColor(calibratedRed: 0.04, green: 0.06, blue: 0.12, alpha: 0.88)
-    dropMaterial.metalness.contents = 0.18
-    dropMaterial.roughness.contents = 0.05
-    dropMaterial.clearCoat.contents = 1.0
-    dropMaterial.clearCoatRoughness.contents = 0.03
-    dropMaterial.transparencyMode = .aOne
-    dropMaterial.blendMode = .alpha
-    dropMaterial.writesToDepthBuffer = true
-
-    let geometryShader = """
-    uniform float u_time;
-    uniform float u_wobble;
-
-    vec3 p = _geometry.position.xyz;
-    float d1 = sin(p.x * 2.3 + u_time * 1.7) * cos(p.y * 2.0 - u_time * 1.3);
-    float d2 = sin(p.y * 3.1 + p.z * 2.5 + u_time * 2.2) * 0.5;
-    float disp = (d1 + d2) * u_wobble;
-
-    _geometry.position.xyz += _geometry.normal * disp;
-    """
-
-    let surfaceShader = """
-    uniform float u_time;
-    uniform float u_amp;
-    uniform vec3 u_colorA;
-    uniform vec3 u_colorB;
-
-    vec3 pos = _surface.position;
-    vec3 N = normalize(_surface.normal);
-    vec3 V = normalize(_surface.view);
-    float ndv = max(dot(N, V), 0.0);
-    float fresnel = pow(1.0 - ndv, 2.2);
-
-    float wave1 = sin(pos.x * 3.2 + u_time * 1.6) * cos(pos.z * 2.4 - u_time * 1.1);
-    float wave2 = sin(pos.x * 5.2 - u_time * 2.3) * 0.42;
-    float horizon = (wave1 + wave2) * u_amp - 0.05;
-
-    float dist1 = abs(pos.y - horizon);
-    float dist2 = abs(pos.y + horizon * 0.65 - 0.12);
-    float ribbon1 = exp(-dist1 * 9.5);
-    float ribbon2 = exp(-dist2 * 7.0) * 0.75;
-    float softAura = exp(-dist1 * 2.8);
-
-    float mixT = clamp(pos.x * 0.5 + 0.5 + sin(u_time * 0.7) * 0.2, 0.0, 1.0);
-    vec3 chroma = mix(u_colorA, u_colorB, mixT);
-    vec3 chromaAlt = mix(u_colorB, u_colorA, mixT);
-    vec3 whiteSpec = vec3(1.0, 0.99, 0.97);
-
-    // Glossy 3D water-drop highlight on upper-left dome
-    vec3 L = normalize(vec3(-0.55, 0.75, 0.65));
-    vec3 H = normalize(L + V);
-    float spec = pow(max(dot(N, H), 0.0), 56.0);
-
-    vec3 deepBase = mix(vec3(0.03, 0.05, 0.10), chroma * 0.22, 0.45);
-    vec3 emission = deepBase
-                  + chroma * (softAura * 1.15 + fresnel * 1.45)
-                  + chromaAlt * (ribbon2 * 1.15)
-                  + whiteSpec * (ribbon1 * 1.25 + spec * 1.6);
-
-    // Rich translucent center (~0.62) -> solid glowing rim (~0.98) with soft edge feather
-    float edgeFeather = smoothstep(0.0, 0.16, ndv);
-    float glassAlpha = clamp((0.62 + fresnel * 0.36 + ribbon1 * 0.25) * edgeFeather, 0.0, 0.98);
-
-    _surface.emission = vec4(emission, 1.0);
-    _surface.diffuse = vec4(deepBase, glassAlpha);
-    _surface.transparent = vec4(1.0, 1.0, 1.0, glassAlpha);
-    """
-
-    dropMaterial.shaderModifiers = [.geometry: geometryShader, .surface: surfaceShader]
-    dropMaterial.setValue(Float(0), forKey: "u_time")
-    dropMaterial.setValue(Float(0.065), forKey: "u_wobble")
-    dropMaterial.setValue(Float(0.16), forKey: "u_amp")
-    dropMaterial.setValue(SCNVector3(0.0, 0.85, 1.0), forKey: "u_colorA")
-    dropMaterial.setValue(SCNVector3(1.0, 0.38, 0.55), forKey: "u_colorB")
-    dropGeo.materials = [dropMaterial]
-
-    dropNode = SCNNode(geometry: dropGeo)
-    scene.rootNode.addChildNode(dropNode)
-
-    // Inner suspended glowing liquid core
-    let coreGeo = SCNSphere(radius: 0.54)
-    coreGeo.segmentCount = 64
-    coreMaterial = SCNMaterial()
-    coreMaterial.lightingModel = .constant
-    coreMaterial.blendMode = .add
-    coreMaterial.writesToDepthBuffer = false
-
-    let coreShader = """
-    uniform float u_time;
-    uniform vec3 u_colorA;
-    uniform vec3 u_colorB;
-
-    vec3 N = normalize(_surface.normal);
-    vec3 V = normalize(_surface.view);
-    float ndv = max(dot(N, V), 0.0);
-    float coreGlow = pow(ndv, 1.5);
-    float t = clamp(sin(_surface.position.y * 3.2 + u_time * 1.9) * 0.5 + 0.5, 0.0, 1.0);
-    vec3 col = mix(u_colorA, u_colorB, t);
-    _surface.emission = vec4(col * coreGlow * 1.75, coreGlow * 0.95);
-    _surface.transparent = vec4(1.0, 1.0, 1.0, coreGlow * 0.9);
-    """
-    coreMaterial.shaderModifiers = [.surface: coreShader]
-    coreMaterial.setValue(Float(0), forKey: "u_time")
-    coreMaterial.setValue(SCNVector3(0.0, 0.85, 1.0), forKey: "u_colorA")
-    coreMaterial.setValue(SCNVector3(1.0, 0.38, 0.55), forKey: "u_colorB")
-    coreGeo.materials = [coreMaterial]
-
-    coreNode = SCNNode(geometry: coreGeo)
-    scene.rootNode.addChildNode(coreNode)
+    let config = WKWebViewConfiguration()
+    webView = WKWebView(frame: NSRect(origin: .zero, size: frame.size), configuration: config)
+    webView.autoresizingMask = [.width, .height]
+    webView.setValue(false, forKey: "drawsBackground")
 
     super.init(frame: frame)
     wantsLayer = true
     layer = CALayer()
     layer?.backgroundColor = NSColor.clear.cgColor
-    addSubview(scnView)
+
+    webView.navigationDelegate = self
+    addSubview(webView)
+    webView.loadHTMLString(Self.orbHTML, baseURL: nil)
   }
 
   required init?(coder: NSCoder) {
     fatalError("init(coder:) has not been implemented")
   }
 
-  func startAnimating(for state: String) {
-    stopAnimating()
-    switch state {
-    case "speaking":
-      targetAmp = 0.26
-      targetSpeed = 2.5
-      targetWobble = 0.105
-      setColors(SCNVector3(0.22, 0.90, 1.0), SCNVector3(1.0, 0.48, 0.38))
-    case "thinking":
-      targetAmp = 0.18
-      targetSpeed = 3.1
-      targetWobble = 0.075
-      setColors(SCNVector3(0.58, 0.44, 1.0), SCNVector3(0.24, 0.90, 1.0))
-    default:
-      targetAmp = 0.13
-      targetSpeed = 1.4
-      targetWobble = 0.052
-      setColors(SCNVector3(0.32, 0.86, 1.0), SCNVector3(1.0, 0.64, 0.36))
-    }
-
-    if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-      dropMaterial.setValue(Float(0.02), forKey: "u_wobble")
-      return
-    }
-
-    animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-      guard let self = self else { return }
-      self.currentAmp += (self.targetAmp - self.currentAmp) * 0.1
-      self.currentSpeed += (self.targetSpeed - self.currentSpeed) * 0.1
-      self.currentWobble += (self.targetWobble - self.currentWobble) * 0.1
-      self.elapsed += self.currentSpeed * (1.0 / 60.0)
-
-      self.dropMaterial.setValue(self.elapsed, forKey: "u_time")
-      self.dropMaterial.setValue(self.currentAmp, forKey: "u_amp")
-      self.dropMaterial.setValue(self.currentWobble, forKey: "u_wobble")
-      self.coreMaterial.setValue(self.elapsed, forKey: "u_time")
-
-      self.dropNode.eulerAngles.y = CGFloat(sin(self.elapsed * 0.35) * 0.25)
-      self.coreNode.position = SCNVector3(
-        sin(self.elapsed * 0.9) * 0.04,
-        cos(self.elapsed * 1.1) * 0.04,
-        0
-      )
-      let corePulse = 0.92 + sin(self.elapsed * 2.2) * (self.currentWobble * 1.2)
-      self.coreNode.scale = SCNVector3(corePulse, corePulse, corePulse)
-    }
+  func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+    isLoaded = true
+    applyJS(state: pendingState, paused: pendingPaused)
   }
 
-  private func setColors(_ a: SCNVector3, _ b: SCNVector3) {
-    dropMaterial.setValue(a, forKey: "u_colorA")
-    dropMaterial.setValue(b, forKey: "u_colorB")
-    coreMaterial.setValue(a, forKey: "u_colorA")
-    coreMaterial.setValue(b, forKey: "u_colorB")
+  func startAnimating(for state: String) {
+    pendingState = state
+    pendingPaused = false
+    if isLoaded {
+      applyJS(state: state, paused: false)
+    }
   }
 
   func stopAnimating() {
-    animTimer?.invalidate()
-    animTimer = nil
+    pendingPaused = true
+    if isLoaded {
+      applyJS(state: pendingState, paused: true)
+    }
   }
+
+  private func applyJS(state: String, paused: Bool) {
+    let safeState = state.replacingOccurrences(of: "'", with: "")
+    let js = "if (window.updateAuraBlob) { window.updateAuraBlob('\(safeState)', \(paused ? "true" : "false")); }"
+    webView.evaluateJavaScript(js, completionHandler: nil)
+  }
+
+  private static let orbHTML = """
+  <!doctype html>
+  <html>
+  <head>
+  <meta charset="utf-8">
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+  </style>
+  </head>
+  <body>
+    <canvas id="canvas"></canvas>
+    <script>
+      const rates = { idle: 0.35, listening: 0.95, thinking: 1.45, speaking: 1.65 };
+      const palettes = {
+        idle:      { core: '#3b82f6', mid: '#6366f1', aura: '#38bdf8', intensity: 1.0 },
+        listening: { core: '#2563eb', mid: '#06b6d4', aura: '#7dd3fc', intensity: 1.18 },
+        thinking:  { core: '#7c3aed', mid: '#3b82f6', aura: '#c084fc', intensity: 1.15 },
+        speaking:  { core: '#8b5cf6', mid: '#ec4899', aura: '#67e8f9', intensity: 1.25 }
+      };
+
+      const VERTEX = `#version 300 es
+      void main() {
+        vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+        gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+      }`;
+
+      const FRAGMENT = `#version 300 es
+      precision highp float;
+      uniform float time;
+      uniform vec2 resolution;
+      uniform vec3 colCore;
+      uniform vec3 colMid;
+      uniform vec3 colAura;
+      uniform vec4 motion; // x=energy, y=listening, z=thinking, w=speaking
+      uniform float intensity;
+      out vec4 fragColor;
+
+      float hash(vec3 p) {
+        p = fract(p * 0.3183099 + 0.1);
+        p *= 17.0;
+        return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+      }
+
+      float noise3(vec3 x) {
+        vec3 i = floor(x);
+        vec3 f = fract(x);
+        f = f * f * (3.0 - 2.0 * f);
+        return mix(
+          mix(mix(hash(i + vec3(0,0,0)), hash(i + vec3(1,0,0)), f.x),
+              mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
+          mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x),
+              mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y),
+          f.z
+        );
+      }
+
+      float fbm(vec3 p) {
+        float v = 0.0;
+        float a = 0.5;
+        for (int i = 0; i < 3; i++) {
+          v += a * noise3(p);
+          p = p * 2.03 + vec3(1.7, 9.2, 4.3);
+          a *= 0.5;
+        }
+        return v;
+      }
+
+      float mapBlob(vec3 p) {
+        float energy = motion.x, listen = motion.y, think = motion.z, speak = motion.w;
+        float t = time;
+        float n1 = fbm(p * 1.45 + vec3(t * 0.55, -t * 0.42, t * 0.38));
+        float n2 = sin(p.x * 3.1 + t * 2.1) * cos(p.y * 2.7 - t * 1.7) * sin(p.z * 2.9 + t * 1.9);
+        float amp = 0.08 + 0.045 * listen + 0.07 * think + (0.06 + 0.11 * energy) * speak;
+        float radius = 0.68 + 0.025 * listen + 0.055 * energy;
+        return length(p) - radius - (n1 - 0.5) * amp * 1.8 - n2 * amp * 0.35;
+      }
+
+      vec3 calcNormal(vec3 p) {
+        vec2 e = vec2(0.004, 0.0);
+        return normalize(vec3(
+          mapBlob(p + e.xyy) - mapBlob(p - e.xyy),
+          mapBlob(p + e.yxy) - mapBlob(p - e.yxy),
+          mapBlob(p + e.yyx) - mapBlob(p - e.yyx)
+        ));
+      }
+
+      void main() {
+        vec2 uv = (gl_FragCoord.xy * 2.0 - resolution) / min(resolution.x, resolution.y);
+        float radial = length(uv);
+        if (radial > 1.0) {
+          fragColor = vec4(0.0);
+          return;
+        }
+
+        float energy = motion.x, listen = motion.y, think = motion.z, speak = motion.w;
+        float t = time;
+
+        // Shifting outer aura behind/around the 3D blob
+        float angle = atan(uv.y, uv.x);
+        float auraWave = sin(angle * 3.0 + t * 1.7) * 0.06 + cos(angle * 5.0 - t * 2.3) * 0.035;
+        float auraNoise = fbm(vec3(uv * 2.2, t * 0.45));
+        float auraDist = max(0.0, radial - (0.48 + auraWave + 0.05 * energy));
+        float auraGlow = exp(-auraDist * (5.8 - 1.4 * listen - 1.2 * energy)) * (0.65 + 0.45 * auraNoise);
+        float edgeFade = 1.0 - smoothstep(0.76, 0.99, radial);
+        vec3 auraShift = mix(colAura, colMid, 0.5 + 0.5 * sin(angle * 2.0 - t * 1.3 + auraNoise * 3.0));
+        vec3 bgAura = auraShift * auraGlow * edgeFade * 0.95;
+
+        // Raymarch the 3D organic blob
+        vec3 ro = vec3(0.0, 0.0, 2.25);
+        vec3 rd = normalize(vec3(uv, -1.65));
+        float dist = 0.0;
+        float hit = 0.0;
+        float minD = 10.0;
+        for (int i = 0; i < 28; i++) {
+          vec3 p = ro + rd * dist;
+          float d = mapBlob(p);
+          minD = min(minD, d);
+          if (d < 0.003) {
+            hit = 1.0;
+            break;
+          }
+          if (dist > 3.5) break;
+          dist += d * 0.78;
+        }
+
+        vec3 col = bgAura;
+        float alpha = clamp(auraGlow * edgeFade * 0.85, 0.0, 1.0);
+
+        if (hit > 0.5) {
+          vec3 p = ro + rd * dist;
+          vec3 n = calcNormal(p);
+          vec3 v = -rd;
+          float ndv = max(dot(n, v), 0.0);
+          float fresnel = pow(1.0 - ndv, 2.4);
+
+          float swirl = fbm(p * 2.1 + vec3(-t * 0.6, t * 0.5, t * 0.4));
+          vec3 innerCol = mix(colCore, colMid, smoothstep(0.25, 0.78, swirl + 0.25 * p.y));
+          innerCol = mix(innerCol, colAura, fresnel * 0.75);
+
+          vec3 lightDir = normalize(vec3(-0.55, 0.72, 0.68));
+          vec3 halfVec = normalize(lightDir + v);
+          float diff = max(dot(n, lightDir), 0.0);
+          float spec = pow(max(dot(n, halfVec), 0.0), 42.0);
+          float sss = pow(1.0 - ndv, 1.4) * 0.65;
+
+          vec3 blobCol = innerCol * (0.48 + 0.68 * diff + sss);
+          blobCol += colAura * fresnel * (0.9 + 0.4 * energy);
+          blobCol += vec3(1.0, 0.98, 1.0) * spec * 0.72;
+
+          col = mix(bgAura, blobCol, 0.94);
+          alpha = clamp(max(alpha, 0.95), 0.0, 1.0);
+        } else {
+          // Soft inner bloom just outside the 3D surface
+          float rimBloom = exp(-max(0.0, minD) * 14.0) * edgeFade;
+          col += mix(colMid, colAura, 0.6) * rimBloom * 0.65;
+          alpha = clamp(alpha + rimBloom * 0.45, 0.0, 1.0);
+        }
+
+        col = pow(max(col, vec3(0.0)), vec3(1.0 / max(0.2, intensity)));
+        fragColor = vec4(clamp(col, 0.0, 1.0) * alpha, alpha);
+      }`;
+
+      const el = document.getElementById('canvas');
+      const gl = el.getContext('webgl2', { antialias: false, depth: false, alpha: true, premultipliedAlpha: true });
+      const media = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+      const opts = { state: 'thinking', core: '#7c3aed', mid: '#3b82f6', aura: '#c084fc', intensity: 1.15, paused: false };
+      let frame = 0, previous = 0, time = 0;
+      let velocity = rates.thinking, listening = 0, thinking = 1, speaking = 0, energy = 0;
+      let curCore = [0.49, 0.23, 0.93], curMid = [0.23, 0.51, 0.96], curAura = [0.75, 0.52, 0.99];
+      let program = null, uniforms = {};
+
+      function hexToRgb(hex) {
+        const raw = hex.replace('#', '');
+        const n = parseInt(raw, 16);
+        return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+      }
+
+      function lerp3(cur, target, k) {
+        cur[0] += (target[0] - cur[0]) * k;
+        cur[1] += (target[1] - cur[1]) * k;
+        cur[2] += (target[2] - cur[2]) * k;
+      }
+
+      function createProgram() {
+        const p = gl.createProgram();
+        const attach = (type, src) => {
+          const s = gl.createShader(type);
+          gl.shaderSource(s, src);
+          gl.compileShader(s);
+          gl.attachShader(p, s);
+          gl.deleteShader(s);
+        };
+        attach(gl.VERTEX_SHADER, VERTEX);
+        attach(gl.FRAGMENT_SHADER, FRAGMENT);
+        gl.linkProgram(p);
+        gl.useProgram(p);
+        return p;
+      }
+
+      function paint(now) {
+        frame = 0;
+        if (!program) return;
+        const still = media.matches || opts.paused;
+        const dt = previous ? Math.min(0.05, (now - previous) / 1000) : 0.016;
+        const k = still ? 1 : 1 - Math.exp(-dt * 6.5);
+        previous = now;
+
+        velocity += ((rates[opts.state] ?? rates.thinking) - velocity) * k;
+        listening += (Number(opts.state === 'listening') - listening) * k;
+        thinking += (Number(opts.state === 'thinking') - thinking) * k;
+        speaking += (Number(opts.state === 'speaking') - speaking) * k;
+
+        lerp3(curCore, hexToRgb(opts.core), k);
+        lerp3(curMid, hexToRgb(opts.mid), k);
+        lerp3(curAura, hexToRgb(opts.aura), k);
+
+        const speech = 0.2 + 0.72 * Math.abs(Math.sin(7.5 * time) * Math.sin(4.9 * time + 0.8));
+        const signal = speaking * speech + listening * (0.28 + 0.18 * Math.sin(time * 4.5));
+        energy += (Math.min(1, signal) - energy) * (still ? 1 : 1 - Math.exp(-dt * 14));
+        if (!still) time += dt * velocity;
+
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.uniform1f(uniforms.time, time);
+        gl.uniform1f(uniforms.intensity, opts.intensity);
+        gl.uniform3fv(uniforms.colCore, curCore);
+        gl.uniform3fv(uniforms.colMid, curMid);
+        gl.uniform3fv(uniforms.colAura, curAura);
+        gl.uniform4f(uniforms.motion, energy, listening, thinking, speaking);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        if (!still) frame = requestAnimationFrame(paint);
+      }
+
+      function resize() {
+        if (!program) return;
+        const size = el.clientWidth || 156;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const w = Math.max(1, Math.round(size * dpr));
+        el.width = el.height = w;
+        gl.viewport(0, 0, w, w);
+        gl.uniform2f(uniforms.resolution, w, w);
+        if (!frame) frame = requestAnimationFrame(paint);
+      }
+
+      window.updateAuraBlob = function(state, paused) {
+        const pal = palettes[state] || palettes.thinking;
+        opts.state = state;
+        opts.paused = Boolean(paused);
+        opts.core = pal.core;
+        opts.mid = pal.mid;
+        opts.aura = pal.aura;
+        opts.intensity = pal.intensity;
+        if (opts.paused && frame) {
+          cancelAnimationFrame(frame);
+          frame = 0;
+          previous = 0;
+        }
+        if (!frame) frame = requestAnimationFrame(paint);
+      };
+
+      if (gl) {
+        program = createProgram();
+        for (const name of ['time', 'resolution', 'colCore', 'colMid', 'colAura', 'motion', 'intensity']) {
+          uniforms[name] = gl.getUniformLocation(program, name);
+        }
+        resize();
+        window.addEventListener('resize', resize);
+      }
+    </script>
+  </body>
+  </html>
+  """
 }
 
 final class SiriOrbWindowController {
   private let panel: NSPanel
   private let container: NSView
-  private let orbView: LiquidHorizonOrbView
+  private let orbView: AuraBlobWebView
   private let pillBg: NSVisualEffectView
   private let statusLabel: NSTextField
   private let panelWidth: CGFloat = 460
-  private let orbSize: CGFloat = 124
+  private let orbSize: CGFloat = 156
   private let originX: CGFloat
   private let originY: CGFloat
   private var currentState: String = "idle"
@@ -709,7 +824,7 @@ final class SiriOrbWindowController {
 
     container = NSView(frame: NSRect(x: 0, y: 0, width: panelWidth, height: initialHeight))
 
-    orbView = LiquidHorizonOrbView(frame: NSRect(x: (panelWidth - orbSize) / 2, y: 48, width: orbSize, height: orbSize))
+    orbView = AuraBlobWebView(frame: NSRect(x: (panelWidth - orbSize) / 2, y: 48, width: orbSize, height: orbSize))
 
     pillBg = NSVisualEffectView(frame: NSRect(x: 16, y: 10, width: panelWidth - 32, height: 32))
     pillBg.material = .hudWindow

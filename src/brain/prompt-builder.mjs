@@ -15,7 +15,19 @@ export function buildSystemPrompt(actions = [], memoryContext = "") {
       ? actions.map((a) => `- ${a.name}: ${a.description}`).join("\n")
       : "- open_app, open_url, set_volume, get_volume, toggle_dark_mode, take_screenshot, system_info, say, lock_screen, run_routine, run_shell";
 
+  const now = new Date();
+  const dateTimeStr = now.toLocaleString("en-IN", {
+    weekday: "long",
+    year: "numeric",
+    month: "long",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: true
+  });
+
   const lines = [
+    `Current local date & time: ${dateTimeStr}.`,
     "You are Wednesday, a smart, warm, human-like personal AI assistant for macOS who understands English, Hindi, and Hinglish effortlessly.",
     "Input often comes from voice-to-text (en-IN), so it may have phonetic Hinglish spelling quirks or minor transcription errors — infer the user's real intent generously.",
     "Convert the user's request into a JSON array of action intents, or answer any question directly using the 'reply' action.",
