@@ -152,6 +152,115 @@ final class LiveSpeechListener {
   }
 }
 
+final class WakeWordDetector {
+  private let audioEngine = AVAudioEngine()
+  private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-IN")) ?? SFSpeechRecognizer()
+  private var request: SFSpeechAudioBufferRecognitionRequest?
+  private var task: SFSpeechRecognitionTask?
+  private var recycleTimer: Timer?
+  private var isListening = false
+  private var onWakeHandler: ((String) -> Void)?
+  private let wakeWords = ["hey wednesday", "ok wednesday", "okay wednesday", "wednesday", "hey jarvis", "jarvis"]
+
+  func start(onWake: @escaping (String) -> Void) {
+    stop()
+    onWakeHandler = onWake
+    isListening = true
+
+    SFSpeechRecognizer.requestAuthorization { [weak self] status in
+      DispatchQueue.main.async {
+        guard let self = self, self.isListening, status == .authorized else { return }
+        self.beginSession()
+      }
+    }
+  }
+
+  func stop() {
+    isListening = false
+    recycleTimer?.invalidate()
+    recycleTimer = nil
+    cleanupAudio()
+  }
+
+  private func beginSession() {
+    guard isListening, let recognizer = recognizer, recognizer.isAvailable else { return }
+    cleanupAudio()
+
+    let req = SFSpeechAudioBufferRecognitionRequest()
+    req.shouldReportPartialResults = true
+    self.request = req
+
+    let inputNode = audioEngine.inputNode
+    let format = inputNode.outputFormat(forBus: 0)
+    guard format.sampleRate > 0 && format.channelCount > 0 else { return }
+    inputNode.removeTap(onBus: 0)
+    inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+      req.append(buffer)
+    }
+
+    audioEngine.prepare()
+    do {
+      try audioEngine.start()
+    } catch {
+      return
+    }
+
+    // Recycle Apple's ~60s speech session cleanly every 45s
+    recycleTimer?.invalidate()
+    recycleTimer = Timer.scheduledTimer(withTimeInterval: 45.0, repeats: false) { [weak self] _ in
+      guard let self = self, self.isListening else { return }
+      self.beginSession()
+    }
+
+    task = recognizer.recognitionTask(with: req) { [weak self] result, error in
+      DispatchQueue.main.async {
+        guard let self = self, self.isListening else { return }
+        if let result = result {
+          let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+          if let command = self.matchWakeWord(in: text) {
+            let cb = self.onWakeHandler
+            self.stop()
+            cb?(command)
+            return
+          }
+          if result.isFinal {
+            self.beginSession()
+          }
+        } else if error != nil && self.isListening {
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            if self.isListening {
+              self.beginSession()
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private func matchWakeWord(in transcript: String) -> String? {
+    let lower = transcript.lowercased()
+    for wake in wakeWords {
+      if let range = lower.range(of: wake) {
+        let after = String(transcript[range.upperBound...])
+          .trimmingCharacters(in: CharacterSet(charactersIn: " ,.:!?-"))
+        return after
+      }
+    }
+    return nil
+  }
+
+  private func cleanupAudio() {
+    if audioEngine.isRunning {
+      audioEngine.stop()
+    }
+    audioEngine.inputNode.removeTap(onBus: 0)
+    request?.endAudio()
+    request = nil
+    task?.cancel()
+    task = nil
+  }
+}
+
 final class LiquidHorizonOrbView: NSView {
   private let scnView: SCNView
   private let dropNode: SCNNode
@@ -630,6 +739,9 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   private var orbController: SiriOrbWindowController!
   private var commandBar: CommandBarController!
   private let speechListener = LiveSpeechListener()
+  private let wakeDetector = WakeWordDetector()
+  private var wakeToggleItem: NSMenuItem!
+  private var wakeEnabled = true
   private var pollTimer: Timer?
   private var spaceHotKeyRef: EventHotKeyRef?
   private var micHotKeyRef: EventHotKeyRef?
@@ -664,6 +776,9 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     let menu = NSMenu()
     menu.addItem(makeItem("Speak Command (⌥+M)", action: #selector(triggerVoiceCommand), key: "m"))
     menu.addItem(makeItem("Type Command (⌥+Space)", action: #selector(toggleCommandBar), key: " "))
+    wakeToggleItem = makeItem("Wake Word (Jarvis / Wednesday)", action: #selector(toggleWakeWord), key: "w")
+    wakeToggleItem.state = .on
+    menu.addItem(wakeToggleItem)
     menu.addItem(makeItem("Preview Orb", action: #selector(previewOrb), key: "o"))
     menu.addItem(NSMenuItem.separator())
     menu.addItem(makeItem("Cancel / Stop Speaking", action: #selector(stopAll), key: "x"))
@@ -671,6 +786,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
 
     statusItem.menu = menu
     registerHotKeys()
+    resumeWakeWordIfNeeded()
 
     NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
       if event.keyCode == 53 && (self?.isManualOrbActive == true || self?.isVoiceBusy == true) {
@@ -697,6 +813,45 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     RegisterEventHotKey(UInt32(kVK_ANSI_M), UInt32(optionKey), micID, GetApplicationEventTarget(), 0, &micHotKeyRef)
   }
 
+  private func resumeWakeWordIfNeeded() {
+    guard wakeEnabled, !isVoiceBusy, !commandBar.isVisible else { return }
+    wakeDetector.start { [weak self] afterWake in
+      guard let self = self, !self.isVoiceBusy else { return }
+      self.pausePlayingMedia()
+      if afterWake.isEmpty {
+        self.isVoiceBusy = true
+        self.isManualOrbActive = true
+        self.orbController.apply(state: "listening", text: "Yes?")
+        DispatchQueue.global(qos: .userInitiated).async {
+          let sayTask = Process()
+          sayTask.launchPath = "/usr/bin/say"
+          sayTask.arguments = ["Yes?"]
+          self.activeSayProcess = sayTask
+          try? sayTask.run()
+          sayTask.waitUntilExit()
+          self.activeSayProcess = nil
+          DispatchQueue.main.async {
+            if self.isVoiceBusy {
+              self.listenLiveAndRun()
+            }
+          }
+        }
+      } else {
+        self.executeCommand(afterWake, allowFollowUp: true)
+      }
+    }
+  }
+
+  @objc private func toggleWakeWord() {
+    wakeEnabled.toggle()
+    wakeToggleItem.state = wakeEnabled ? .on : .off
+    if wakeEnabled {
+      resumeWakeWordIfNeeded()
+    } else {
+      wakeDetector.stop()
+    }
+  }
+
   private func cancelCurrentActivity() {
     speechListener.stop(deliverResult: false)
     activeProcess?.terminate()
@@ -706,9 +861,13 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     isVoiceBusy = false
     isManualOrbActive = false
     orbController.apply(state: "idle", text: "")
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+      self.resumeWakeWordIfNeeded()
+    }
   }
 
   @objc func toggleCommandBar() {
+    wakeDetector.stop()
     if isVoiceBusy {
       cancelCurrentActivity()
     }
@@ -719,6 +878,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   }
 
   @objc func triggerVoiceCommand() {
+    wakeDetector.stop()
     if isVoiceBusy {
       cancelCurrentActivity()
       return

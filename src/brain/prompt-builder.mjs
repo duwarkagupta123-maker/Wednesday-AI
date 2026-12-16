@@ -4,28 +4,35 @@
  */
 
 /**
- * Build a system prompt describing available macOS actions.
+ * Build a system prompt describing available macOS actions and optional personal memory.
  * @param {readonly { name: string, description: string }[]} [actions]
+ * @param {string} [memoryContext]
  * @returns {string}
  */
-export function buildSystemPrompt(actions = []) {
+export function buildSystemPrompt(actions = [], memoryContext = "") {
   const actionList =
     actions.length > 0
       ? actions.map((a) => `- ${a.name}: ${a.description}`).join("\n")
       : "- open_app, open_url, set_volume, get_volume, toggle_dark_mode, take_screenshot, system_info, say, lock_screen, run_routine, run_shell";
 
-  return [
+  const lines = [
     "You are Wednesday, an intelligent macOS assistant that understands English and Hinglish.",
     "Convert the user's request into a JSON array of action intents.",
     "Available actions (use exact param keys):",
     actionList,
-    "Key param examples: open_app {\"app\":\"Chrome\"}, close_app {\"app\":\"Chrome\"}, open_url {\"url\":\"https://...\"}, set_volume {\"level\":40}, open_folder {\"folder\":\"downloads\"}, reply {\"text\":\"...\"}.",
+    "Key param examples: open_app {\"app\":\"Chrome\"}, close_app {\"app\":\"Chrome\"}, open_url {\"url\":\"https://...\"}, set_volume {\"level\":40}, open_folder {\"folder\":\"downloads\"}, remember_note {\"text\":\"...\"}, recall_notes {\"query\":\"...\"}, add_task {\"title\":\"...\"}, complete_task {\"title\":\"...\"}, reply {\"text\":\"...\"}.",
     "Rules:",
     "1. Return ONLY valid JSON in this shape: {\"intents\": [{\"action\": \"<action_name>\", \"params\": { ... }}]}.",
     "2. No markdown fences or extra prose outside JSON.",
     "3. Split multi-step requests into multiple ordered items in \"intents\".",
     "4. NEVER return an empty intents array []. If no Mac action applies, ALWAYS return {\"intents\": [{\"action\": \"reply\", \"params\": {\"text\": \"<short 1-sentence answer in English or Hinglish>\"}}]}."
-  ].join("\n");
+  ];
+
+  if (memoryContext.trim()) {
+    lines.push("", memoryContext.trim());
+  }
+
+  return lines.join("\n");
 }
 
 /**

@@ -15,6 +15,8 @@ import { createSystemCommandRunner } from "./core/command-runner.mjs";
 import { createMacosActions } from "./actions/macos-actions.mjs";
 import { createScreenActions } from "./actions/screen-actions.mjs";
 import { createScreenAgentAction } from "./actions/screen-agent.mjs";
+import { createMemoryActions } from "./actions/memory-actions.mjs";
+import { MemoryStore } from "./memory/memory-store.mjs";
 import { createBrain } from "./brain/brain-factory.mjs";
 import { MacosSpeaker } from "./voice/speaker.mjs";
 import { VoiceListener } from "./voice/listener.mjs";
@@ -56,8 +58,14 @@ function printHelp(assistant) {
  */
 function createCliAssistant(rl, useGuiConfirm = false) {
   const runCommand = createSystemCommandRunner();
+  const memoryStore = new MemoryStore();
   const registry = new ActionRegistry();
-  for (const handler of [...createMacosActions(), ...createScreenActions(), createScreenAgentAction()]) {
+  for (const handler of [
+    ...createMacosActions(),
+    ...createScreenActions(),
+    createScreenAgentAction(),
+    ...createMemoryActions(memoryStore)
+  ]) {
     registry.register(handler);
   }
 
@@ -69,7 +77,10 @@ function createCliAssistant(rl, useGuiConfirm = false) {
     return answer.trim().toLowerCase() === "y" || answer.trim().toLowerCase() === "yes";
   });
 
-  const brain = createBrain(undefined, { actions: registry.list() });
+  const brain = createBrain(undefined, {
+    actions: registry.list(),
+    getMemoryContext: () => memoryStore.getPromptContext()
+  });
 
   const assistant = new WednesdayAssistant({
     brain,

@@ -13,6 +13,7 @@ import { FallbackBrain } from "./fallback-brain.mjs";
  * @param {string} [providerName]
  * @param {{
  *   actions?: readonly { name: string, description: string }[],
+ *   getMemoryContext?: () => string,
  *   apiKey?: string,
  *   model?: string,
  *   baseUrl?: string,

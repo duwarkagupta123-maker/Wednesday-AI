@@ -19,6 +19,8 @@ export { createSystemCommandRunner } from "./core/command-runner.mjs";
 export { createMacosActions } from "./actions/macos-actions.mjs";
 export { createScreenActions } from "./actions/screen-actions.mjs";
 export { createScreenAgentAction } from "./actions/screen-agent.mjs";
+export { createMemoryActions } from "./actions/memory-actions.mjs";
+export { MemoryStore, DEFAULT_MEMORY_PATH } from "./memory/memory-store.mjs";
 export { LocalRuleBrain } from "./brain/local-rule-brain.mjs";
 export { GeminiBrain } from "./brain/gemini-brain.mjs";
 export { OllamaBrain } from "./brain/ollama-brain.mjs";

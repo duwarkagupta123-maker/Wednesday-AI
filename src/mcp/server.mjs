@@ -16,6 +16,8 @@ import { createSystemCommandRunner } from "../core/command-runner.mjs";
 import { createMacosActions } from "../actions/macos-actions.mjs";
 import { createScreenActions } from "../actions/screen-actions.mjs";
 import { createScreenAgentAction } from "../actions/screen-agent.mjs";
+import { createMemoryActions } from "../actions/memory-actions.mjs";
+import { MemoryStore } from "../memory/memory-store.mjs";
 import { createBrain } from "../brain/brain-factory.mjs";
 
 const PROTOCOL_VERSION = "2024-11-05";
@@ -165,13 +167,22 @@ async function startStdioServer() {
   loadEnvFile(resolve(projectRoot, ".env"));
 
   const allowRisky = process.env["WEDNESDAY_MCP_ALLOW_RISKY"] === "true";
+  const memoryStore = new MemoryStore();
   const registry = new ActionRegistry();
-  for (const handler of [...createMacosActions(), ...createScreenActions(), createScreenAgentAction()]) {
+  for (const handler of [
+    ...createMacosActions(),
+    ...createScreenActions(),
+    createScreenAgentAction(),
+    ...createMemoryActions(memoryStore)
+  ]) {
     registry.register(handler);
   }
 
   const assistant = new WednesdayAssistant({
-    brain: createBrain(undefined, { actions: registry.list() }),
+    brain: createBrain(undefined, {
+      actions: registry.list(),
+      getMemoryContext: () => memoryStore.getPromptContext()
+    }),
     registry,
     safetyGuard: new SafetyGuard(async () => allowRisky),
     runCommand: createSystemCommandRunner()

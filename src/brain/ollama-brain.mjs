@@ -22,13 +22,16 @@ export class OllamaBrain {
   #fetchFn;
   /** @type {readonly { name: string, description: string }[]} */
   #actions;
+  /** @type {() => string} */
+  #getMemoryContext;
 
   /**
    * @param {{
    *   baseUrl?: string,
    *   model?: string,
    *   fetchFn?: typeof fetch,
-   *   actions?: readonly { name: string, description: string }[]
+   *   actions?: readonly { name: string, description: string }[],
+   *   getMemoryContext?: () => string
    * }} [options]
    */
   constructor(options = {}) {
@@ -37,6 +40,7 @@ export class OllamaBrain {
     this.#model = (options.model ?? process.env["WEDNESDAY_OLLAMA_MODEL"] ?? DEFAULT_MODEL).trim();
     this.#fetchFn = options.fetchFn ?? fetch;
     this.#actions = options.actions ?? [];
+    this.#getMemoryContext = options.getMemoryContext ?? (() => "");
   }
 
   /**
@@ -60,7 +64,7 @@ export class OllamaBrain {
         keep_alive: "10m",
         options: { temperature: 0.2, num_predict: 120 },
         messages: [
-          { role: "system", content: buildSystemPrompt(this.#actions) },
+          { role: "system", content: buildSystemPrompt(this.#actions, this.#getMemoryContext()) },
           { role: "user", content: clean }
         ]
       }),

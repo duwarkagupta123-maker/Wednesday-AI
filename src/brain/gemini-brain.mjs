@@ -21,13 +21,16 @@ export class GeminiBrain {
   #fetchFn;
   /** @type {readonly { name: string, description: string }[]} */
   #actions;
+  /** @type {() => string} */
+  #getMemoryContext;
 
   /**
    * @param {{
    *   apiKey?: string,
    *   model?: string,
    *   fetchFn?: typeof fetch,
-   *   actions?: readonly { name: string, description: string }[]
+   *   actions?: readonly { name: string, description: string }[],
+   *   getMemoryContext?: () => string
    * }} [options]
    */
   constructor(options = {}) {
@@ -39,6 +42,7 @@ export class GeminiBrain {
     this.#model = (options.model ?? process.env["WEDNESDAY_GEMINI_MODEL"] ?? DEFAULT_MODEL).trim();
     this.#fetchFn = options.fetchFn ?? fetch;
     this.#actions = options.actions ?? [];
+    this.#getMemoryContext = options.getMemoryContext ?? (() => "");
   }
 
   /**
@@ -61,7 +65,7 @@ export class GeminiBrain {
       },
       body: JSON.stringify({
         systemInstruction: {
-          parts: [{ text: buildSystemPrompt(this.#actions) }]
+          parts: [{ text: buildSystemPrompt(this.#actions, this.#getMemoryContext()) }]
         },
         contents: [{ role: "user", parts: [{ text: clean }] }],
         generationConfig: {

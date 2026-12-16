@@ -108,6 +108,30 @@ const INTENT_RULES = [
     build: (_m, rawText) => ({ action: "see_screen", params: { question: rawText }, rawText })
   },
   {
+    pattern: /^(?:remember|yaad\s*rakh(?:o|na)?|note\s+that)\s+(.+)$/i,
+    build: (m, rawText) => ({ action: "remember_note", params: { text: (m[1] ?? "").trim() }, rawText })
+  },
+  {
+    pattern: /^(?:what\s+do\s+you\s+remember(?:\s+about)?|recall|kya\s+yaad\s+hai|my\s+memories|show\s+memories)(?:\s+(.+))?$/i,
+    build: (m, rawText) => ({ action: "recall_notes", params: { query: (m[1] ?? "").trim() }, rawText })
+  },
+  {
+    pattern: /^(?:forget|bhool\s*ja(?:o)?)\s+(.+)$/i,
+    build: (m, rawText) => ({ action: "forget_note", params: { query: (m[1] ?? "").trim() }, rawText })
+  },
+  {
+    pattern: /^(?:add\s+task|todo\s+add|task\s+add|kaam\s+likh(?:o)?)\s+(.+)$/i,
+    build: (m, rawText) => ({ action: "add_task", params: { title: (m[1] ?? "").trim() }, rawText })
+  },
+  {
+    pattern: /^(?:list\s+tasks|show\s+(?:my\s+)?tasks|my\s+tasks|kya\s+kaam\s+hai|pending\s+tasks)$/i,
+    build: (_m, rawText) => ({ action: "list_tasks", params: {}, rawText })
+  },
+  {
+    pattern: /^(?:complete\s+task|finish\s+task|done\s+task|task\s+complete)\s+(.+)$/i,
+    build: (m, rawText) => ({ action: "complete_task", params: { title: (m[1] ?? "").trim() }, rawText })
+  },
+  {
     pattern: /^(?:say|bol|speak)\s+(.+)$/i,
     build: (m, rawText) => ({ action: "say", params: { text: (m[1] ?? "").trim() }, rawText })
   },

@@ -138,6 +138,17 @@
 - **Consequences**:
   - Zero polling lag or background CPU/mic noise; instant activation from any app.
 
+### ADR-013: Step 10 Persistent Personal Memory & Task Store
+- **Date**: 2026-12-16
+- **Status**: Accepted
+- **Context**: Every `cli.mjs` invocation starts in a fresh process, so Wednesday previously forgot user facts, preferences, and tasks between commands.
+- **Decision**:
+  - **JSON-Backed `MemoryStore` (`src/memory/memory-store.mjs`)**: Stores personal memories (`notes`) and persistent `tasks` in `~/.wednesday/memory.json` (configurable via `WEDNESDAY_MEMORY_PATH` or constructor path for isolated tests).
+  - **Memory & Task `ActionHandler`s (`src/actions/memory-actions.mjs`)**: `remember_note`, `recall_notes`, `forget_note` (`moderate`, gated by `SafetyGuard`), `add_task`, `list_tasks`, `complete_task`.
+  - **Context Injection**: `MemoryStore.getPromptContext()` is passed to `buildSystemPrompt` so Gemini and Ollama brains can answer personal questions using saved memories.
+- **Consequences**:
+  - Zero external database dependencies; memories persist across voice, CLI, and MCP sessions.
+
 ---
 
 ## Iteration Cycles
