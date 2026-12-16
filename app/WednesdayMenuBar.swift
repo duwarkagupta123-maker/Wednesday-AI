@@ -367,7 +367,7 @@ final class WakeWordDetector {
                 return
               }
               self.inlineDebounceTimer?.invalidate()
-              self.inlineDebounceTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: false) { [weak self] _ in
+              self.inlineDebounceTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { [weak self] _ in
                 guard let self = self, self.isListening else { return }
                 let finalCmd = self.pendingInlineCommand
                 let cb = self.onWakeHandler
@@ -391,7 +391,7 @@ final class WakeWordDetector {
                 return
               }
               self.inlineDebounceTimer?.invalidate()
-              self.inlineDebounceTimer = Timer.scheduledTimer(withTimeInterval: 0.7, repeats: false) { [weak self] _ in
+              self.inlineDebounceTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: false) { [weak self] _ in
                 guard let self = self, self.isListening else { return }
                 let finalCmd = self.pendingInlineCommand
                 let cb = self.onWakeHandler
@@ -940,13 +940,119 @@ private func hotKeyHandler(
   return noErr
 }
 
+final class WarmTtsClient {
+  private let lock = NSLock()
+  private var process: Process?
+  private var stdinHandle: FileHandle?
+  private var stdoutHandle: FileHandle?
+  private var buffer = Data()
+
+  func warmUp(projectRoot: String, edgeBin: String?) {
+    lock.lock()
+    defer { lock.unlock() }
+    _ = ensureWorkerLocked(projectRoot: projectRoot, edgeBin: edgeBin)
+  }
+
+  func stop() {
+    lock.lock()
+    defer { lock.unlock() }
+    process?.terminate()
+    process = nil
+    stdinHandle = nil
+    stdoutHandle = nil
+    buffer.removeAll()
+  }
+
+  func synthesize(text: String, voice: String, rate: String, outPath: String, projectRoot: String, edgeBin: String?) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard ensureWorkerLocked(projectRoot: projectRoot, edgeBin: edgeBin),
+          let inHandle = stdinHandle,
+          let outHandle = stdoutHandle else {
+      return false
+    }
+
+    let payload: [String: String] = ["text": text, "voice": voice, "rate": rate, "out": outPath]
+    guard var data = try? JSONSerialization.data(withJSONObject: payload) else {
+      return false
+    }
+    data.append(0x0A)
+    inHandle.write(data)
+
+    while true {
+      let chunk = outHandle.availableData
+      if chunk.isEmpty {
+        process = nil
+        stdinHandle = nil
+        stdoutHandle = nil
+        return false
+      }
+      buffer.append(chunk)
+      if let nlIndex = buffer.firstIndex(of: 0x0A) {
+        let lineData = buffer.subdata(in: 0..<nlIndex)
+        buffer.removeSubrange(0...nlIndex)
+        let line = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return line == "OK"
+      }
+    }
+  }
+
+  private func resolvePython(edgeBin: String?) -> String? {
+    if let edgeBin = edgeBin,
+       let content = try? String(contentsOfFile: edgeBin, encoding: .utf8),
+       let firstLine = content.components(separatedBy: .newlines).first,
+       firstLine.hasPrefix("#!") {
+      let shebang = String(firstLine.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+      if FileManager.default.isExecutableFile(atPath: shebang) {
+        return shebang
+      }
+    }
+    for py in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"] {
+      if FileManager.default.isExecutableFile(atPath: py) {
+        return py
+      }
+    }
+    return nil
+  }
+
+  private func ensureWorkerLocked(projectRoot: String, edgeBin: String?) -> Bool {
+    if let p = process, p.isRunning {
+      return true
+    }
+    let workerScript = "\(projectRoot)/scripts/tts-worker.py"
+    guard FileManager.default.fileExists(atPath: workerScript),
+          let py = resolvePython(edgeBin: edgeBin) else {
+      return false
+    }
+    let p = Process()
+    p.launchPath = py
+    p.arguments = [workerScript]
+    let inPipe = Pipe()
+    let outPipe = Pipe()
+    p.standardInput = inPipe
+    p.standardOutput = outPipe
+    p.standardError = FileHandle.nullDevice
+    do {
+      try p.run()
+      process = p
+      stdinHandle = inPipe.fileHandleForWriting
+      stdoutHandle = outPipe.fileHandleForReading
+      buffer.removeAll()
+      return true
+    } catch {
+      return false
+    }
+  }
+}
+
 final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   private var statusItem: NSStatusItem!
   private var orbController: SiriOrbWindowController!
   private var commandBar: CommandBarController!
   private let speechListener = LiveSpeechListener()
   private let wakeDetector = WakeWordDetector()
-  private let bargeInDetector = WakeWordDetector(wakeWords: ["hey jarvis", "jarvis", "hey wednesday", "wednesday", "stop", "wait", "ruko"])
+  private let bargeInDetector = WakeWordDetector(wakeWords: ["hey jarvis", "jarvis", "hey wednesday", "wednesday", "stop", "wait", "ruko", "bas", "cancel"])
+  private let warmTts = WarmTtsClient()
   private var wakeToggleItem: NSMenuItem!
   private var wakeEnabled = true
   private var pollTimer: Timer?
@@ -1000,6 +1106,10 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
 
     statusItem.menu = menu
     registerHotKeys()
+    DispatchQueue.global(qos: .utility).async { [weak self] in
+      guard let self = self else { return }
+      self.warmTts.warmUp(projectRoot: self.projectRoot, edgeBin: self.resolveEdgeTtsBinary())
+    }
     resumeWakeWordIfNeeded()
 
     NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
@@ -1135,7 +1245,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
 
     speechListener.start(
       initialIdleSeconds: 5.0,
-      endOfSpeechSeconds: 0.75,
+      endOfSpeechSeconds: 0.55,
       onPartial: { [weak self] partial in
         self?.orbController.apply(state: "listening", text: partial)
       },
@@ -1321,11 +1431,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     DispatchQueue.main.async {
       self.orbController.apply(state: "speaking", text: spoken)
       self.bargeInDetector.start(
-        interruptOnAnySpeech: true,
-        echoText: spoken,
-        onSpeechInterrupt: { [weak self] in
-          self?.muteSpeakingForInterrupt()
-        },
+        interruptOnAnySpeech: false,
         onWake: { [weak self] afterWake in
           self?.interruptSpeakingAndListen(inlineCommand: afterWake)
         }
@@ -1338,23 +1444,35 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     let tmpMp3 = "/tmp/wednesday-say-\(Int(Date().timeIntervalSince1970 * 1000)).mp3"
 
     var playedNeural = false
-    if ProcessInfo.processInfo.environment["WEDNESDAY_TTS"] != "system",
-       let edgeBin = resolveEdgeTtsBinary() {
-      let ttsTask = Process()
-      ttsTask.launchPath = edgeBin
-      ttsTask.arguments = [
-        "--voice=\(neuralVoice)",
-        "--rate=+12%",
-        "--text=\(spoken)",
-        "--write-media=\(tmpMp3)"
-      ]
-      ttsTask.standardOutput = FileHandle.nullDevice
-      ttsTask.standardError = FileHandle.nullDevice
-      self.activeSayProcess = ttsTask
-      try? ttsTask.run()
-      ttsTask.waitUntilExit()
+    if ProcessInfo.processInfo.environment["WEDNESDAY_TTS"] != "system" {
+      let edgeBin = resolveEdgeTtsBinary()
+      var synthOk = warmTts.synthesize(
+        text: spoken,
+        voice: neuralVoice,
+        rate: "+12%",
+        outPath: tmpMp3,
+        projectRoot: projectRoot,
+        edgeBin: edgeBin
+      )
 
-      if self.isVoiceBusy && !self.isInterrupted && ttsTask.terminationStatus == 0 && FileManager.default.fileExists(atPath: tmpMp3) {
+      if !synthOk, let edgeBin = edgeBin, self.isVoiceBusy && !self.isInterrupted {
+        let ttsTask = Process()
+        ttsTask.launchPath = edgeBin
+        ttsTask.arguments = [
+          "--voice=\(neuralVoice)",
+          "--rate=+12%",
+          "--text=\(spoken)",
+          "--write-media=\(tmpMp3)"
+        ]
+        ttsTask.standardOutput = FileHandle.nullDevice
+        ttsTask.standardError = FileHandle.nullDevice
+        self.activeSayProcess = ttsTask
+        try? ttsTask.run()
+        ttsTask.waitUntilExit()
+        synthOk = ttsTask.terminationStatus == 0
+      }
+
+      if synthOk && self.isVoiceBusy && !self.isInterrupted && FileManager.default.fileExists(atPath: tmpMp3) {
         let playTask = Process()
         playTask.launchPath = "/usr/bin/afplay"
         playTask.arguments = [tmpMp3]

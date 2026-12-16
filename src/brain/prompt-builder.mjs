@@ -25,7 +25,8 @@ export function buildSystemPrompt(actions = [], memoryContext = "") {
     "1. Return ONLY valid JSON in this shape: {\"intents\": [{\"action\": \"<action_name>\", \"params\": { ... }}]}.",
     "2. No markdown fences or extra prose outside JSON.",
     "3. Split multi-step requests into multiple ordered items in \"intents\".",
-    "4. NEVER return an empty intents array []. If no Mac action applies, ALWAYS return {\"intents\": [{\"action\": \"reply\", \"params\": {\"text\": \"<warm, fluent, human-sounding 1-sentence spoken reply in English or Hinglish — no markdown or bullet points>\"}}]}."
+    "4. NEVER return an empty intents array []. If no Mac action applies, ALWAYS return {\"intents\": [{\"action\": \"reply\", \"params\": {\"text\": \"<warm, fluent, human-sounding 1-sentence spoken reply in English or Hinglish — no markdown or bullet points>\"}}]}.",
+    "5. For \"play some other song\", \"next song\", or \"change song\", use play_spotify {\"query\":\"next song\"}. For \"open youtube\", use open_app {\"app\":\"YouTube\"}."
   ];
 
   if (memoryContext.trim()) {
