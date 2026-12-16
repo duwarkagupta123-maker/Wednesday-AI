@@ -20,7 +20,7 @@ export function buildSystemPrompt(actions = [], memoryContext = "") {
     "Convert the user's request into a JSON array of action intents.",
     "Available actions (use exact param keys):",
     actionList,
-    "Key param examples: open_app {\"app\":\"Chrome\"}, close_app {\"app\":\"Chrome\"}, open_url {\"url\":\"https://...\"}, set_volume {\"level\":40}, open_folder {\"folder\":\"downloads\"}, remember_note {\"text\":\"...\"}, recall_notes {\"query\":\"...\"}, add_task {\"title\":\"...\"}, complete_task {\"title\":\"...\"}, reply {\"text\":\"...\"}.",
+    "Key param examples: open_app {\"app\":\"Chrome\"}, close_app {\"app\":\"Chrome\"}, open_url {\"url\":\"https://...\"}, play_spotify {\"query\":\"...\"}, play_youtube {\"query\":\"...\"}, pause_media {}, set_volume {\"level\":40}, open_folder {\"folder\":\"downloads\"}, remember_note {\"text\":\"...\"}, recall_notes {\"query\":\"...\"}, add_task {\"title\":\"...\"}, complete_task {\"title\":\"...\"}, reply {\"text\":\"...\"}.",
     "Rules:",
     "1. Return ONLY valid JSON in this shape: {\"intents\": [{\"action\": \"<action_name>\", \"params\": { ... }}]}.",
     "2. No markdown fences or extra prose outside JSON.",

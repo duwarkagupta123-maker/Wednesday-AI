@@ -17,6 +17,7 @@ import { createMacosActions } from "../actions/macos-actions.mjs";
 import { createScreenActions } from "../actions/screen-actions.mjs";
 import { createScreenAgentAction } from "../actions/screen-agent.mjs";
 import { createMemoryActions } from "../actions/memory-actions.mjs";
+import { createMediaActions } from "../actions/media-actions.mjs";
 import { MemoryStore } from "../memory/memory-store.mjs";
 import { createBrain } from "../brain/brain-factory.mjs";
 
@@ -173,7 +174,8 @@ async function startStdioServer() {
     ...createMacosActions(),
     ...createScreenActions(),
     createScreenAgentAction(),
-    ...createMemoryActions(memoryStore)
+    ...createMemoryActions(memoryStore),
+    ...createMediaActions()
   ]) {
     registry.register(handler);
   }

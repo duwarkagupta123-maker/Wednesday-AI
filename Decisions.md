@@ -149,6 +149,19 @@
 - **Consequences**:
   - Zero external database dependencies; memories persist across voice, CLI, and MCP sessions.
 
+### ADR-014: Step 11 Direct Spotify & YouTube Playback Actions
+- **Date**: 2026-12-16
+- **Status**: Accepted
+- **Context**: Commands like "play something on Spotify" or "open yt and play a video on X" previously only opened the app or homepage without starting playback or playing a video.
+- **Decision**:
+  - **Add `src/actions/media-actions.mjs`**:
+    - `play_spotify`: Resumes/plays Spotify via AppleScript for generic requests, or opens `spotify:search:<query>` for specific tracks/artists.
+    - `play_youtube`: Fetches YouTube search results (`fetchFn` injectable for offline tests), extracts the top `videoId`, and opens `https://www.youtube.com/watch?v=<id>&autoplay=1` (falling back to search results if offline).
+    - `pause_media`: Pauses active Spotify or Apple Music playback.
+  - **Smart Compound Rule**: Collapse `"open yt/youtube and play ..."` and `"open spotify and play ..."` into a single `play_youtube` / `play_spotify` intent so duplicate tabs are not opened.
+- **Consequences**:
+  - Zero extra dependencies; YouTube topics auto-play the top matching video and Spotify commands trigger playback directly.
+
 ---
 
 ## Iteration Cycles

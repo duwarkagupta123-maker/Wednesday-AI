@@ -132,6 +132,26 @@ const INTENT_RULES = [
     build: (m, rawText) => ({ action: "complete_task", params: { title: (m[1] ?? "").trim() }, rawText })
   },
   {
+    pattern: /(?:pause|stop)\s+(?:music|spotify|song|songs|media)|(?:gaana|music)\s+(?:band|pause|stop)/i,
+    build: (_m, rawText) => ({ action: "pause_media", params: {}, rawText })
+  },
+  {
+    pattern: /(?:play|chala(?:o)?)\s+(.+?)\s+(?:on|in|par|pe)\s+spotify|^spotify\s+(?:par|pe|mein)\s+(?:(?:play|chala(?:o)?)\s+)?(.+?)(?:\s+(?:play|chala(?:o)?))?$|^(?:play|chala(?:o)?)\s+(?:on\s+)?spotify$/i,
+    build: (m, rawText) => ({
+      action: "play_spotify",
+      params: { query: (m[1] ?? m[2] ?? "").replace(/\s+(?:play|chala(?:o)?)$/i, "").trim() },
+      rawText
+    })
+  },
+  {
+    pattern: /(?:play|chala(?:o)?)\s+(?:(?:a\s+)?video\s+(?:on|about)\s+)?(.+?)\s+(?:on|in|par|pe)\s+(?:yt|youtube)|^(?:yt|youtube)\s+(?:par|pe|mein)\s+(?:(?:play|chala(?:o)?)\s+)?(?:(?:a\s+)?video\s+(?:on|about)\s+)?(.+?)(?:\s+(?:play|chala(?:o)?))?$|^(?:play|chala(?:o)?)\s+(?:a\s+)?video\s+(?:on|about)\s+(.+)/i,
+    build: (m, rawText) => ({
+      action: "play_youtube",
+      params: { query: (m[1] ?? m[2] ?? m[3] ?? "").replace(/\s+(?:play|chala(?:o)?)$/i, "").trim() },
+      rawText
+    })
+  },
+  {
     pattern: /^(?:say|bol|speak)\s+(.+)$/i,
     build: (m, rawText) => ({ action: "say", params: { text: (m[1] ?? "").trim() }, rawText })
   },
@@ -224,13 +244,26 @@ function stripFillers(clause) {
     .trim();
 }
 
+function normalizeMediaCompound(input) {
+  return input
+    .replace(
+      /(?:open|khol)\s+(?:yt|youtube)\s+(?:and|aur|then|phir)\s+(?:play|chala(?:o)?)\s+(?:(?:a\s+)?video\s+(?:on|about)\s+)?(.+)/i,
+      "play $1 on youtube"
+    )
+    .replace(
+      /(?:open|khol)\s+spotify\s+(?:and|aur|then|phir)\s+(?:play|chala(?:o)?)\s+(.+)/i,
+      "play $1 on spotify"
+    );
+}
+
 /**
  * Split a compound natural-language request into individual clauses.
  * @param {string} input
  * @returns {string[]}
  */
 function splitClauses(input) {
-  return input
+  const normalized = normalizeMediaCompound(input);
+  return normalized
     .split(/\s*(?:,|\band\b|\baur\b|\bthen\b|\bphir\b)\s*/i)
     .map((part) => stripFillers(part.trim()))
     .filter(Boolean);

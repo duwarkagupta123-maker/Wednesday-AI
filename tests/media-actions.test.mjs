@@ -1,0 +1,89 @@
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { ActionRegistry } from "../src/core/action-registry.mjs";
+import { SafetyGuard } from "../src/core/safety-guard.mjs";
+import { WednesdayAssistant } from "../src/core/assistant.mjs";
+import { createMediaActions } from "../src/actions/media-actions.mjs";
+import { LocalRuleBrain } from "../src/brain/local-rule-brain.mjs";
+
+function createMediaHarness(mockFetch) {
+  /** @type {{ cmd: string, args: readonly string[] }[]} */
+  const calls = [];
+  const registry = new ActionRegistry();
+  for (const h of createMediaActions({ fetchFn: mockFetch })) {
+    registry.register(h);
+  }
+  const assistant = new WednesdayAssistant({
+    brain: new LocalRuleBrain(),
+    registry,
+    safetyGuard: new SafetyGuard(async () => true),
+    runCommand: async (cmd, args) => {
+      calls.push({ cmd, args });
+      return { code: 0, stdout: "ok", stderr: "" };
+    }
+  });
+  return { assistant, calls };
+}
+
+describe("MediaActions", () => {
+  it("plays Spotify directly for generic 'play something on spotify'", async () => {
+    const { assistant, calls } = createMediaHarness();
+    const res = await assistant.handleInput("play something on spotify");
+
+    assert.equal(res[0]?.ok, true);
+    assert.equal(res[0]?.message, "Playing Spotify.");
+    assert.deepEqual(calls[0], { cmd: "open", args: ["-a", "Spotify"] });
+    assert.deepEqual(calls[1], { cmd: "osascript", args: ["-e", 'tell application "Spotify" to play'] });
+  });
+
+  it("opens Spotify search URI for specific song/artist queries", async () => {
+    const { assistant, calls } = createMediaHarness();
+    const res = await assistant.handleInput("play kesariya on spotify");
+
+    assert.equal(res[0]?.ok, true);
+    assert.deepEqual(calls[0], { cmd: "open", args: ["spotify:search:kesariya"] });
+  });
+
+  it("collapses 'open yt and play a video on <topic>' and auto-plays top YouTube video", async () => {
+    /** @type {typeof fetch} */
+    const mockFetch = async () =>
+      new Response('<html>{"videoId":"dQw4w9WgXcQ"}</html>', { status: 200 });
+
+    const { assistant, calls } = createMediaHarness(mockFetch);
+    const res = await assistant.handleInput("open yt and play a video on react hooks");
+
+    assert.equal(res.length, 1);
+    assert.equal(res[0]?.ok, true);
+    assert.equal(res[0]?.message, "Playing react hooks on YouTube.");
+    assert.deepEqual(calls[0], {
+      cmd: "open",
+      args: ["https://www.youtube.com/watch?v=dQw4w9WgXcQ&autoplay=1"]
+    });
+  });
+
+  it("falls back to YouTube search URL when offline", async () => {
+    /** @type {typeof fetch} */
+    const mockFetch = async () => {
+      throw new Error("Offline");
+    };
+
+    const { assistant, calls } = createMediaHarness(mockFetch);
+    const res = await assistant.handleInput("youtube par lofi beats chalao");
+
+    assert.equal(res[0]?.ok, true);
+    assert.equal(res[0]?.message, "Searched lofi beats on YouTube.");
+    assert.deepEqual(calls[0], {
+      cmd: "open",
+      args: ["https://www.youtube.com/results?search_query=lofi%20beats"]
+    });
+  });
+
+  it("pauses media on 'pause music'", async () => {
+    const { assistant, calls } = createMediaHarness();
+    const res = await assistant.handleInput("pause music");
+
+    assert.equal(res[0]?.ok, true);
+    assert.equal(calls[0]?.cmd, "osascript");
+    assert.match(calls[0]?.args[1] ?? "", /Spotify/);
+  });
+});
