@@ -26,4 +26,26 @@ describe("Phase 6 — SpeechProvider", () => {
     await provider.speak("fallback-trigger");
     assert.equal(calls[calls.length - 1]?.cmd, "say");
   });
+
+  it("supports macos-say direct mode and VoiceListener listenOnce", async () => {
+    /** @type {{ cmd: string, args: readonly string[] }[]} */
+    const calls = [];
+    const provider = createSpeechProvider({
+      ttsProvider: "macos",
+      voice: "Rishi",
+      runCommand: async (cmd, args) => {
+        calls.push({ cmd, args });
+        if (cmd === "which") {
+          return { code: 1, stdout: "", stderr: "" };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      }
+    });
+
+    assert.equal(provider.ttsName, "macos-say");
+    await provider.speak("Hello Wednesday");
+    assert.equal(calls.some((c) => c.cmd === "say"), true);
+    const heard = await provider.listenOnce();
+    assert.equal(heard.mode, "unavailable");
+  });
 });

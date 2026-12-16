@@ -102,4 +102,33 @@ describe("Phase 3 — Hybrid Vector Memory", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("enforces category filtering and expires past-due records", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "wednesday-vmem-exp-"));
+    try {
+      let current = 1_000_000;
+      const store = new VectorMemoryStore({
+        filePath: join(dir, "vectors.json"),
+        now: () => new Date(current)
+      });
+      store.upsert({
+        userId: "duwaraka",
+        text: "Temporary meeting at 5pm",
+        category: "task",
+        expiresAt: new Date(current + 60_000).toISOString()
+      });
+      store.upsert({
+        userId: "duwaraka",
+        text: "Prefers dark mode",
+        category: "preference"
+      });
+
+      assert.equal(store.list({ userId: "duwaraka", category: "task" }).length, 1);
+      current += 120_000;
+      assert.equal(store.list({ userId: "duwaraka", category: "task" }).length, 0);
+      assert.equal(store.list({ userId: "duwaraka", category: "preference" }).length, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

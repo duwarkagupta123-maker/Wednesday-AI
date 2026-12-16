@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { loadEnvFile } from "./core/env-loader.mjs";
 import { ActionRegistry } from "./core/action-registry.mjs";
 import { SafetyGuard } from "./core/safety-guard.mjs";
-import { WednesdayAssistant } from "./core/assistant.mjs";
+import { Orchestrator } from "./orchestration/orchestrator.mjs";
 import { createSystemCommandRunner } from "./core/command-runner.mjs";
 import { ChatHistory } from "./core/chat-history.mjs";
 import { createMacosActions } from "./actions/macos-actions.mjs";
@@ -81,17 +81,20 @@ function createCliAssistant(rl, useGuiConfirm = false) {
     return answer.trim().toLowerCase() === "y" || answer.trim().toLowerCase() === "yes";
   });
 
+  const getMemoryContext = () =>
+    [memoryStore.getPromptContext(), chatHistory.toPromptContext()].filter(Boolean).join("\n\n");
+
   const brain = createBrain(undefined, {
     actions: registry.list(),
-    getMemoryContext: () =>
-      [memoryStore.getPromptContext(), chatHistory.toPromptContext()].filter(Boolean).join("\n\n")
+    getMemoryContext
   });
 
-  const assistant = new WednesdayAssistant({
+  const assistant = new Orchestrator({
     brain,
     registry,
     safetyGuard,
     runCommand,
+    getMemoryContext,
     onTurnComplete: (input, summary) => chatHistory.appendTurn(input, summary)
   });
 

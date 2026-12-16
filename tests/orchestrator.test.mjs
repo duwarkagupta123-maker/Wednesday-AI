@@ -114,4 +114,29 @@ describe("Phase 2 — Orchestrator", () => {
     assert.equal(out.results[0]?.ok, true);
     assert.match(out.results[0]?.message ?? "", /fallback\.example/);
   });
+
+  it("enforces maxSteps limit and stops repeated identical failures", async () => {
+    const registry = createTestRegistry();
+    const brain = {
+      name: "mock",
+      async parse() {
+        return [
+          { action: "open_app", params: { app: "BrokenApp" } },
+          { action: "open_app", params: { app: "BrokenApp" } },
+          { action: "open_app", params: { app: "BrokenApp" } }
+        ];
+      }
+    };
+    const orchestrator = new Orchestrator({
+      brain,
+      registry,
+      safetyGuard: new SafetyGuard(async () => true),
+      runCommand: async () => ({ code: 0, stdout: "", stderr: "" }),
+      maxSteps: 2
+    });
+
+    const out = await orchestrator.run("open BrokenApp repeatedly");
+    assert.equal(out.stepsExecuted, 2);
+    assert.equal(out.results.some((r) => /repeated failure/i.test(r.message)), true);
+  });
 });

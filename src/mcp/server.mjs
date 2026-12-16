@@ -13,6 +13,7 @@ import { ActionRegistry } from "../core/action-registry.mjs";
 import { SafetyGuard } from "../core/safety-guard.mjs";
 import { WednesdayAssistant } from "../core/assistant.mjs";
 import { createSystemCommandRunner } from "../core/command-runner.mjs";
+import { showMacosConfirmDialog } from "../voice/popup.mjs";
 import { createMacosActions } from "../actions/macos-actions.mjs";
 import { createScreenActions } from "../actions/screen-actions.mjs";
 import { createScreenAgentAction } from "../actions/screen-agent.mjs";
@@ -167,7 +168,7 @@ async function startStdioServer() {
   const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
   loadEnvFile(resolve(projectRoot, ".env"));
 
-  const allowRisky = process.env["WEDNESDAY_MCP_ALLOW_RISKY"] === "true";
+  const runCommand = createSystemCommandRunner();
   const memoryStore = new MemoryStore();
   const registry = new ActionRegistry();
   for (const handler of [
@@ -186,8 +187,8 @@ async function startStdioServer() {
       getMemoryContext: () => memoryStore.getPromptContext()
     }),
     registry,
-    safetyGuard: new SafetyGuard(async () => allowRisky),
-    runCommand: createSystemCommandRunner()
+    safetyGuard: new SafetyGuard(async (promptMessage) => showMacosConfirmDialog(runCommand, promptMessage)),
+    runCommand
   });
 
   const server = new McpServer(assistant);

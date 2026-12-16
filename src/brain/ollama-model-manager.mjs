@@ -353,18 +353,27 @@ export class ModelFallbackManager {
 
     const role = roleOverride ?? this.#manager.router.classifyRole(input);
     const selection = this.#manager.router.selectModel(role, status.installed);
+    /** @type {{ model: string, spec: import("./model-config.mjs").RoleModelSpec }[]} */
     const candidates = [];
+    const seen = new Set();
+    const addCandidate = (model, spec) => {
+      if (model && !seen.has(model)) {
+        seen.add(model);
+        candidates.push({ model, spec });
+      }
+    };
+
     if (explicitModel) {
-      candidates.push(explicitModel);
+      addCandidate(explicitModel, selection.spec);
     }
-    if (selection.model && !candidates.includes(selection.model)) {
-      candidates.push(selection.model);
+    if (selection.model) {
+      addCandidate(selection.model, selection.spec);
     }
-    // Always allow falling back to fast model if reasoning/coding model fails.
+    // Always allow falling back to fast model with fast role's spec if reasoning/coding model fails.
     if (role !== "fast") {
       const fastSel = this.#manager.router.selectModel("fast", status.installed);
-      if (fastSel.model && !candidates.includes(fastSel.model)) {
-        candidates.push(fastSel.model);
+      if (fastSel.model) {
+        addCandidate(fastSel.model, fastSel.spec);
       }
     }
 
@@ -375,17 +384,17 @@ export class ModelFallbackManager {
     }
 
     let lastError = null;
-    for (const model of candidates) {
+    for (const candidate of candidates) {
       try {
-        await this.#manager.evictConflictingModels(model, status.loaded);
+        await this.#manager.evictConflictingModels(candidate.model, status.loaded);
         const text = await this.#manager.chat({
-          model,
+          model: candidate.model,
           messages,
-          spec: selection.spec,
+          spec: candidate.spec,
           format,
           onToken
         });
-        return { text, model, role };
+        return { text, model: candidate.model, role };
       } catch (err) {
         lastError = err;
       }

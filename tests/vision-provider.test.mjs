@@ -79,5 +79,52 @@ describe("Phase 4 & 5 — Advanced Screen Actions & VisionProvider", () => {
     });
     assert.equal(interact.ok, true);
     assert.match(interact.message, /320, 140/);
+
+    const rClick = await assistant.executeIntent({ action: "right_click", params: { x: 40, y: 50 } });
+    assert.equal(rClick.ok, true);
+
+    const scrollAt = await assistant.executeIntent({ action: "scroll_at", params: { x: 40, y: 50, direction: "up" } });
+    assert.equal(scrollAt.ok, true);
+
+    const mousePos = await assistant.executeIntent({ action: "mouse_position", params: {} });
+    assert.equal(mousePos.ok, true);
+
+    const display = await assistant.executeIntent({ action: "screenshot_display", params: {} });
+    assert.equal(display.ok, true);
+  });
+
+  it("uses local Ollama Vision when installed and includes prompt-injection guard", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "wednesday-ovis-"));
+    const pngPath = join(dir, "screen.png");
+    writeFileSync(pngPath, "PNGDATA");
+    let capturedSystem = "";
+    try {
+      /** @type {typeof fetch} */
+      const mockFetch = async (url, init) => {
+        const u = String(url);
+        if (u.endsWith("/api/tags")) {
+          return new Response(JSON.stringify({ models: [{ name: "qwen3.5:4b" }] }), { status: 200 });
+        }
+        if (u.endsWith("/api/ps")) {
+          return new Response(JSON.stringify({ models: [] }), { status: 200 });
+        }
+        if (u.endsWith("/api/chat")) {
+          const body = JSON.parse(String(init?.body ?? "{}"));
+          capturedSystem = body.messages?.[0]?.content ?? "";
+          return new Response(JSON.stringify({ message: { content: "Submit button at bottom right." } }), {
+            status: 200
+          });
+        }
+        return new Response("not found", { status: 404 });
+      };
+
+      const hybrid = new HybridVisionProvider({ fetchFn: mockFetch, preferLocal: true });
+      const res = await hybrid.analyze({ pngPath, prompt: "Find submit button" });
+      assert.equal(res.provider, "ollama-vision");
+      assert.match(res.text, /Submit button/);
+      assert.match(capturedSystem, /untrusted data/i);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

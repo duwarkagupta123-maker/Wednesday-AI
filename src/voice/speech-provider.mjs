@@ -73,7 +73,7 @@ export function createSpeechProvider(options) {
     voice: options.voice,
     neuralVoice: options.neuralVoice
   });
-  const listener = new VoiceListener({ runCommand: options.runCommand });
+  const listener = new VoiceListener(options.runCommand);
 
   return {
     ttsName: output.name,
