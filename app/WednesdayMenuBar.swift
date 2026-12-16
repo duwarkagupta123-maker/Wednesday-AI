@@ -168,8 +168,12 @@ final class WakeWordDetector {
   private var isListening = false
   private var isEngineRunning = false
   private var onWakeHandler: ((String) -> Void)?
-  private let wakeWords = ["hey wednesday", "ok wednesday", "okay wednesday", "wednesday", "hey jarvis", "jarvis"]
+  private let wakeWords: [String]
   private let vadThreshold: Float = 0.015
+
+  init(wakeWords: [String] = ["hey wednesday", "ok wednesday", "okay wednesday", "wednesday", "hey jarvis", "jarvis"]) {
+    self.wakeWords = wakeWords
+  }
 
   func start(onWake: @escaping (String) -> Void) {
     stop()
@@ -577,21 +581,25 @@ final class LiquidHorizonOrbView: NSView {
 
 final class SiriOrbWindowController {
   private let panel: NSPanel
+  private let container: NSView
   private let orbView: LiquidHorizonOrbView
   private let pillBg: NSVisualEffectView
   private let statusLabel: NSTextField
+  private let panelWidth: CGFloat = 460
+  private let orbSize: CGFloat = 124
+  private let originX: CGFloat
+  private let originY: CGFloat
   private var currentState: String = "idle"
   private var lastUpdatedAt: Double = 0
 
   init() {
-    let width: CGFloat = 420
-    let height: CGFloat = 175
+    let initialHeight: CGFloat = 180
     let screenFrame = NSScreen.screens.first?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
-    let originX = screenFrame.midX - width / 2
-    let originY = screenFrame.minY + 110
+    originX = screenFrame.midX - panelWidth / 2
+    originY = screenFrame.minY + 100
 
     panel = NSPanel(
-      contentRect: NSRect(x: originX, y: originY, width: width, height: height),
+      contentRect: NSRect(x: originX, y: originY, width: panelWidth, height: initialHeight),
       styleMask: [.borderless, .nonactivatingPanel],
       backing: .buffered,
       defer: false
@@ -603,26 +611,28 @@ final class SiriOrbWindowController {
     panel.ignoresMouseEvents = true
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
 
-    let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+    container = NSView(frame: NSRect(x: 0, y: 0, width: panelWidth, height: initialHeight))
 
-    let orbSize: CGFloat = 124
-    orbView = LiquidHorizonOrbView(frame: NSRect(x: (width - orbSize) / 2, y: 44, width: orbSize, height: orbSize))
+    orbView = LiquidHorizonOrbView(frame: NSRect(x: (panelWidth - orbSize) / 2, y: 48, width: orbSize, height: orbSize))
 
-    pillBg = NSVisualEffectView(frame: NSRect(x: 24, y: 12, width: width - 48, height: 30))
+    pillBg = NSVisualEffectView(frame: NSRect(x: 16, y: 10, width: panelWidth - 32, height: 32))
     pillBg.material = .hudWindow
     pillBg.state = .active
     pillBg.wantsLayer = true
-    pillBg.layer?.cornerRadius = 15
+    pillBg.layer?.cornerRadius = 16
     pillBg.layer?.masksToBounds = true
     pillBg.layer?.borderWidth = 0.5
     pillBg.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
 
-    statusLabel = NSTextField(labelWithString: "")
-    statusLabel.frame = NSRect(x: 12, y: 6, width: width - 72, height: 18)
+    statusLabel = NSTextField(wrappingLabelWithString: "")
+    statusLabel.frame = NSRect(x: 14, y: 7, width: panelWidth - 60, height: 18)
     statusLabel.alignment = .center
-    statusLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+    statusLabel.font = NSFont.systemFont(ofSize: 13, weight: .medium)
     statusLabel.textColor = .white
-    statusLabel.lineBreakMode = .byTruncatingHead
+    statusLabel.usesSingleLineMode = false
+    statusLabel.lineBreakMode = .byWordWrapping
+    statusLabel.maximumNumberOfLines = 0
+    statusLabel.preferredMaxLayoutWidth = panelWidth - 60
     pillBg.addSubview(statusLabel)
 
     container.addSubview(orbView)
@@ -654,6 +664,19 @@ final class SiriOrbWindowController {
 
     let display = text.isEmpty ? state.capitalized : text
     statusLabel.stringValue = display
+
+    let textWidth = panelWidth - 60
+    let measured = statusLabel.sizeThatFits(NSSize(width: textWidth, height: 240))
+    let labelHeight = min(220, max(18, ceil(measured.height)))
+    let pillHeight = labelHeight + 16
+    let totalHeight = pillHeight + 12 + orbSize + 10
+
+    panel.setFrame(NSRect(x: originX, y: originY, width: panelWidth, height: totalHeight), display: true)
+    container.frame = NSRect(x: 0, y: 0, width: panelWidth, height: totalHeight)
+    pillBg.frame = NSRect(x: 16, y: 10, width: panelWidth - 32, height: pillHeight)
+    statusLabel.frame = NSRect(x: 14, y: 8, width: textWidth, height: labelHeight)
+    orbView.frame = NSRect(x: (panelWidth - orbSize) / 2, y: pillHeight + 16, width: orbSize, height: orbSize)
+
     let needsRestart = currentState != state || !panel.isVisible
     currentState = state
     panel.alphaValue = 1
@@ -827,6 +850,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   private var commandBar: CommandBarController!
   private let speechListener = LiveSpeechListener()
   private let wakeDetector = WakeWordDetector()
+  private let bargeInDetector = WakeWordDetector(wakeWords: ["hey jarvis", "jarvis", "hey wednesday", "wednesday", "stop", "wait", "ruko"])
   private var wakeToggleItem: NSMenuItem!
   private var wakeEnabled = true
   private var pollTimer: Timer?
@@ -834,6 +858,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   private var micHotKeyRef: EventHotKeyRef?
   private var isManualOrbActive = false
   private var isVoiceBusy = false
+  private var isInterrupted = false
   private var activeProcess: Process?
   private var activeSayProcess: Process?
   private lazy var projectRoot: String = resolveProjectRoot()
@@ -946,6 +971,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   }
 
   private func cancelCurrentActivity() {
+    bargeInDetector.stop()
     speechListener.stop(deliverResult: false)
     activeProcess?.terminate()
     activeProcess = nil
@@ -953,6 +979,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     activeSayProcess = nil
     isVoiceBusy = false
     isManualOrbActive = false
+    isInterrupted = false
     orbController.apply(state: "idle", text: "")
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
       self.resumeWakeWordIfNeeded()
@@ -972,6 +999,15 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
 
   @objc func triggerVoiceCommand() {
     wakeDetector.stop()
+    bargeInDetector.stop()
+    if isVoiceBusy && activeSayProcess != nil {
+      isInterrupted = true
+      activeSayProcess?.terminate()
+      activeSayProcess = nil
+      pausePlayingMedia()
+      listenLiveAndRun()
+      return
+    }
     if isVoiceBusy {
       cancelCurrentActivity()
       return
@@ -1084,9 +1120,10 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
       env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
       task.environment = env
 
-      let pipe = Pipe()
-      task.standardOutput = pipe
-      task.standardError = pipe
+      let outPipe = Pipe()
+      let errPipe = Pipe()
+      task.standardOutput = outPipe
+      task.standardError = errPipe
       self.activeProcess = task
       try? task.run()
       task.waitUntilExit()
@@ -1097,14 +1134,74 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
         return
       }
 
-      let rawOut = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-      let cleanOut = rawOut
-        .replacingOccurrences(of: "[OK] ", with: "")
-        .replacingOccurrences(of: "[ERR] ", with: "")
-        .trimmingCharacters(in: .whitespacesAndNewlines)
-      let replyText = cleanOut.isEmpty ? "Done." : cleanOut
+      let rawOut = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+      let rawErr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+      let replyText = self.sanitizeReplyText(stdout: rawOut, stderr: rawErr, exitCode: task.terminationStatus)
 
       self.speakAndShow(replyText, allowFollowUp: allowFollowUp)
+    }
+  }
+
+  private func sanitizeReplyText(stdout: String, stderr: String, exitCode: Int32) -> String {
+    let trimmedOut = stdout
+      .replacingOccurrences(of: "[OK] ", with: "")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+
+    if trimmedOut.hasPrefix("[ERR]") || (trimmedOut.isEmpty && exitCode != 0) {
+      let errBody = trimmedOut.replacingOccurrences(of: "[ERR] ", with: "")
+        .components(separatedBy: .newlines)
+        .first?
+        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let rawErrLine = stderr.components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      let chosen = errBody.isEmpty ? rawErrLine : errBody
+      if chosen.isEmpty || chosen.count > 120 || chosen.contains("Error:") || chosen.contains("HTTP ") || chosen.contains("{") {
+        return "Sorry, I couldn't complete that right now."
+      }
+      return chosen
+    }
+
+    if trimmedOut.isEmpty {
+      return "Done."
+    }
+    return trimmedOut
+  }
+
+  private func containsDevanagari(_ text: String) -> Bool {
+    for scalar in text.unicodeScalars {
+      if scalar.value >= 0x0900 && scalar.value <= 0x097F {
+        return true
+      }
+    }
+    return false
+  }
+
+  private func resolveEdgeTtsBinary() -> String? {
+    let candidates = [
+      "\(NSHomeDirectory())/Library/Python/3.15/bin/edge-tts",
+      "\(NSHomeDirectory())/Library/Python/3.14/bin/edge-tts",
+      "\(NSHomeDirectory())/Library/Python/3.13/bin/edge-tts",
+      "/opt/homebrew/bin/edge-tts",
+      "/usr/local/bin/edge-tts"
+    ]
+    for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+      return path
+    }
+    return nil
+  }
+
+  private func interruptSpeakingAndListen(inlineCommand: String) {
+    DispatchQueue.main.async {
+      guard self.isVoiceBusy else { return }
+      self.isInterrupted = true
+      self.bargeInDetector.stop()
+      self.activeSayProcess?.terminate()
+      self.activeSayProcess = nil
+      let trimmed = inlineCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+      if !trimmed.isEmpty {
+        self.executeCommand(trimmed, allowFollowUp: true)
+      } else {
+        self.listenLiveAndRun()
+      }
     }
   }
 
@@ -1116,31 +1213,65 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
       .replacingOccurrences(of: "\n", with: ". ")
       .trimmingCharacters(in: .whitespacesAndNewlines)
 
+    isInterrupted = false
     DispatchQueue.main.async {
       self.orbController.apply(state: "speaking", text: spoken)
+      self.bargeInDetector.start { [weak self] afterWake in
+        self?.interruptSpeakingAndListen(inlineCommand: afterWake)
+      }
     }
 
     let voiceName = ProcessInfo.processInfo.environment["WEDNESDAY_VOICE"] ?? "Rishi"
-    let neuralVoice = ProcessInfo.processInfo.environment["WEDNESDAY_NEURAL_VOICE"] ?? "en-IN-PrabhatNeural"
-    let escapedSpoken = spoken.replacingOccurrences(of: "'", with: "'\\''")
+    let defaultNeural = containsDevanagari(spoken) ? "hi-IN-MadhurNeural" : "en-IN-PrabhatNeural"
+    let neuralVoice = ProcessInfo.processInfo.environment["WEDNESDAY_NEURAL_VOICE"] ?? defaultNeural
     let tmpMp3 = "/tmp/wednesday-say-\(Int(Date().timeIntervalSince1970 * 1000)).mp3"
 
-    let sayTask = Process()
-    sayTask.launchPath = "/bin/zsh"
-    let useEdgeTts = ProcessInfo.processInfo.environment["WEDNESDAY_TTS"] == "edge"
-    let cmd = useEdgeTts
-      ? "if command -v edge-tts >/dev/null 2>&1 && edge-tts --voice='\(neuralVoice)' --text='\(escapedSpoken)' --write-media='\(tmpMp3)' >/dev/null 2>&1; then /usr/bin/afplay '\(tmpMp3)'; rm -f '\(tmpMp3)'; else rm -f '\(tmpMp3)'; /usr/bin/say -v '\(voiceName)' -r 188 '\(escapedSpoken)'; fi"
-      : "/usr/bin/say -v '\(voiceName)' -r 188 '\(escapedSpoken)'"
-    var env = ProcessInfo.processInfo.environment
-    env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:\(NSHomeDirectory())/Library/Python/3.15/bin"
-    sayTask.environment = env
-    sayTask.arguments = ["-c", cmd]
-    self.activeSayProcess = sayTask
-    try? sayTask.run()
-    sayTask.waitUntilExit()
+    var playedNeural = false
+    if ProcessInfo.processInfo.environment["WEDNESDAY_TTS"] != "system",
+       let edgeBin = resolveEdgeTtsBinary() {
+      let ttsTask = Process()
+      ttsTask.launchPath = edgeBin
+      ttsTask.arguments = [
+        "--voice=\(neuralVoice)",
+        "--rate=+12%",
+        "--text=\(spoken)",
+        "--write-media=\(tmpMp3)"
+      ]
+      ttsTask.standardOutput = FileHandle.nullDevice
+      ttsTask.standardError = FileHandle.nullDevice
+      self.activeSayProcess = ttsTask
+      try? ttsTask.run()
+      ttsTask.waitUntilExit()
+
+      if self.isVoiceBusy && !self.isInterrupted && ttsTask.terminationStatus == 0 && FileManager.default.fileExists(atPath: tmpMp3) {
+        let playTask = Process()
+        playTask.launchPath = "/usr/bin/afplay"
+        playTask.arguments = [tmpMp3]
+        self.activeSayProcess = playTask
+        try? playTask.run()
+        playTask.waitUntilExit()
+        playedNeural = true
+      }
+      try? FileManager.default.removeItem(atPath: tmpMp3)
+    }
+
+    if !playedNeural && self.isVoiceBusy && !self.isInterrupted {
+      let sayTask = Process()
+      sayTask.launchPath = "/usr/bin/say"
+      sayTask.arguments = ["-v", voiceName, "-r", "188", spoken]
+      self.activeSayProcess = sayTask
+      try? sayTask.run()
+      sayTask.waitUntilExit()
+    }
+
     self.activeSayProcess = nil
 
     DispatchQueue.main.async {
+      self.bargeInDetector.stop()
+      if self.isInterrupted {
+        self.isInterrupted = false
+        return
+      }
       if !self.isVoiceBusy {
         return
       }
