@@ -128,6 +128,7 @@ function parseCliArgs(argv) {
     voice: flags.has("--voice") || flags.has("--mic"),
     popup: flags.has("--popup"),
     jarvis: flags.has("--jarvis"),
+    guiConfirm: flags.has("--gui-confirm"),
     commandText: textParts.join(" ").trim()
   };
 }
@@ -140,7 +141,7 @@ async function main() {
   const rl = createInterface({ input: stdin, output: stdout });
   const { assistant, safetyGuard, brainName, runCommand } = createCliAssistant(
     rl,
-    args.popup || args.jarvis
+    args.popup || args.jarvis || args.guiConfirm
   );
   const speaker = new MacosSpeaker(runCommand);
   const listener = new VoiceListener(runCommand);

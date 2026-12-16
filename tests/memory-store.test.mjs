@@ -1,9 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MemoryStore } from "../src/memory/memory-store.mjs";
+import { MemoryStore, containsSensitiveSecret } from "../src/memory/memory-store.mjs";
 import { createMemoryActions } from "../src/actions/memory-actions.mjs";
 import { ActionRegistry } from "../src/core/action-registry.mjs";
 import { SafetyGuard } from "../src/core/safety-guard.mjs";
@@ -29,6 +29,38 @@ describe("MemoryStore", () => {
       const done = store2.completeTask("pull request");
       assert.equal(done?.completed, true);
       assert.equal(store2.listTasks(false).length, 0);
+
+      const mode = statSync(file).mode & 0o777;
+      assert.equal(mode, 0o600);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects passwords, tokens, and API keys in memories and tasks", () => {
+    const dir = mkdtempSync(join(tmpdir(), "wed-mem-sec-"));
+    const file = join(dir, "memory.json");
+    try {
+      const store = new MemoryStore(file);
+      assert.equal(containsSensitiveSecret("my password is hunter2"), true);
+      assert.throws(() => store.remember("my password is hunter2"), /sensitive credentials/);
+      assert.throws(() => store.remember("key AIzaSyDummyKey123456789012345"), /sensitive credentials/);
+      assert.throws(() => store.addTask("save sk-proj-123456789012345678901234"), /sensitive credentials/);
+      assert.equal(store.recall().length, 0);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("backs up corrupted memory.json and recovers cleanly", () => {
+    const dir = mkdtempSync(join(tmpdir(), "wed-mem-corrupt-"));
+    const file = join(dir, "memory.json");
+    try {
+      writeFileSync(file, "{broken-json", "utf8");
+      const store = new MemoryStore(file);
+      assert.equal(store.recall().length, 0);
+      const files = readdirSync(dir);
+      assert.ok(files.some((f) => f.startsWith("memory.json.corrupt.")));
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -1,12 +1,32 @@
 /**
  * Persistent JSON-backed personal memory and task store for Wednesday.
+ * Enforces owner-only file permissions (0600), corrupted-file recovery,
+ * and rejects secrets/passwords/API keys.
  * @module memory/memory-store
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
 export const DEFAULT_MEMORY_PATH = join(homedir(), ".wednesday", "memory.json");
+
+const SENSITIVE_PATTERNS = [
+  /\bAIza[0-9A-Za-z_-]{20,}\b/,
+  /\bsk-[A-Za-z0-9_-]{20,}\b/,
+  /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/,
+  /\bAKIA[0-9A-Z]{16}\b/,
+  /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/,
+  /\b(?:my\s+)?(?:password|passcode|pin\s+code|api\s*key|secret\s*key|access\s*token)\s+(?:is|=|:)\s+\S+/i
+];
+
+/**
+ * Check whether text appears to contain a password, token, or API key.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function containsSensitiveSecret(text) {
+  return SENSITIVE_PATTERNS.some((regex) => regex.test(text));
+}
 
 /**
  * @typedef {Object} MemoryNote
@@ -51,7 +71,7 @@ export class MemoryStore {
   }
 
   /**
-   * Save a personal memory note.
+   * Save a personal memory note after validating against secrets.
    * @param {string} text
    * @returns {MemoryNote}
    */
@@ -59,6 +79,9 @@ export class MemoryStore {
     const clean = text.trim();
     if (!clean) {
       throw new Error("Memory text must be non-empty.");
+    }
+    if (containsSensitiveSecret(clean)) {
+      throw new Error("Refusing to store sensitive credentials (passwords, API keys, or tokens) in personal memory.");
     }
     const existing = this.#state.notes.find((n) => n.text.toLowerCase() === clean.toLowerCase());
     if (existing) {
@@ -121,6 +144,9 @@ export class MemoryStore {
     const clean = title.trim();
     if (!clean) {
       throw new Error("Task title must be non-empty.");
+    }
+    if (containsSensitiveSecret(clean)) {
+      throw new Error("Refusing to store sensitive credentials in task titles.");
     }
     /** @type {PersistentTask} */
     const task = Object.freeze({
@@ -194,17 +220,46 @@ export class MemoryStore {
     }
     try {
       const raw = JSON.parse(readFileSync(this.#filePath, "utf8"));
-      return {
-        notes: Array.isArray(raw?.notes) ? raw.notes : [],
-        tasks: Array.isArray(raw?.tasks) ? raw.tasks : []
-      };
+      if (!raw || typeof raw !== "object") {
+        throw new Error("Invalid memory root object");
+      }
+      const rawNotes = Array.isArray(raw.notes) ? raw.notes : [];
+      const rawTasks = Array.isArray(raw.tasks) ? raw.tasks : [];
+
+      /** @type {MemoryNote[]} */
+      const notes = rawNotes.filter(
+        (n) => n && typeof n === "object" && typeof n.id === "string" && typeof n.text === "string"
+      );
+      /** @type {PersistentTask[]} */
+      const tasks = rawTasks.filter(
+        (t) =>
+          t &&
+          typeof t === "object" &&
+          typeof t.id === "string" &&
+          typeof t.title === "string" &&
+          typeof t.completed === "boolean"
+      );
+
+      return { notes, tasks };
     } catch {
+      const backupPath = `${this.#filePath}.corrupt.${Date.now()}`;
+      try {
+        copyFileSync(this.#filePath, backupPath);
+      } catch {
+        // Best-effort backup of corrupted file
+      }
       return { notes: [], tasks: [] };
     }
   }
 
   #save() {
-    mkdirSync(dirname(this.#filePath), { recursive: true });
-    writeFileSync(this.#filePath, JSON.stringify(this.#state, null, 2), "utf8");
+    const dir = dirname(this.#filePath);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(this.#filePath, JSON.stringify(this.#state, null, 2), { encoding: "utf8", mode: 0o600 });
+    try {
+      chmodSync(this.#filePath, 0o600);
+    } catch {
+      // Ignore if platform doesn't support POSIX chmod
+    }
   }
 }

@@ -34,6 +34,8 @@ export function buildInfoPlist() {
   <string>Wednesday needs microphone access to listen for your voice commands.</string>
   <key>NSSpeechRecognitionUsageDescription</key>
   <string>Wednesday uses speech recognition to transcribe your voice commands live.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>Wednesday uses Apple Events to automate macOS apps, media playback, and keyboard input.</string>
 </dict>
 </plist>
 `;

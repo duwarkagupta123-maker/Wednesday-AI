@@ -985,7 +985,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
       let escaped = text.replacingOccurrences(of: "'", with: "'\\''")
       let task = Process()
       task.launchPath = "/bin/zsh"
-      task.arguments = ["-lc", "cd '\(self.projectRoot)' && node src/cli.mjs '\(escaped)'"]
+      task.arguments = ["-lc", "cd '\(self.projectRoot)' && node src/cli.mjs --gui-confirm '\(escaped)'"]
       var env = ProcessInfo.processInfo.environment
       env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
       task.environment = env
@@ -1094,8 +1094,14 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   }
 
   @objc private func quitApp() {
+    wakeDetector.stop()
     cancelCurrentActivity()
     NSApplication.shared.terminate(nil)
+  }
+
+  func applicationWillTerminate(_ notification: Notification) {
+    wakeDetector.stop()
+    cancelCurrentActivity()
   }
 }
 

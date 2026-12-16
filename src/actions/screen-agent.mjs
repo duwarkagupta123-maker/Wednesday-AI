@@ -20,7 +20,7 @@ const MAX_STEPS = 4;
  */
 async function planNextScreenStep(pngPath, goal, history, fetchFn, apiKey) {
   const base64 = readFileSync(pngPath).toString("base64");
-  const model = (process.env["WEDNESDAY_GEMINI_MODEL"] ?? "gemini-2.5-flash").trim();
+  const model = (process.env["WEDNESDAY_GEMINI_MODEL"] ?? "gemini-2.0-flash").trim();
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
 
   const prompt = [

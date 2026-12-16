@@ -8,5 +8,7 @@ describe("Wednesday.app builder", () => {
     assert.match(plist, /<key>CFBundleIdentifier<\/key>\s*<string>com\.wednesday\.menubar<\/string>/);
     assert.match(plist, /<key>LSUIElement<\/key>\s*<true\/>/);
     assert.match(plist, /NSMicrophoneUsageDescription/);
+    assert.match(plist, /NSSpeechRecognitionUsageDescription/);
+    assert.match(plist, /NSAppleEventsUsageDescription/);
   });
 });
