@@ -1,7 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { spawn } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ActionRegistry } from "../src/core/action-registry.mjs";
@@ -542,5 +542,65 @@ describe("Phase 7 — Skydive Stability, Cancellation, Verification & Multi-Disp
     const secondRun = await runWorkerCycle();
     assert.equal(secondRun.code, 0);
     assert.ok(secondRun.lines.some((m) => m.type === "event" && m.state === "listening"));
+  });
+
+  it("recovers SkydiveCaptureCoordinator from no-display/startup failures, stop-during-start, and multi-consumer sharing", () => {
+    const swiftSrc = readFileSync("app/WednesdayMenuBar.swift", "utf8");
+    const match = swiftSrc.match(/final class SkydiveCaptureCoordinator \{[\s\S]*?\n\}/);
+    assert.ok(match, "SkydiveCaptureCoordinator class must exist in app/WednesdayMenuBar.swift");
+
+    const dir = mkdtempSync(join(tmpdir(), "wednesday-coord-"));
+    const testSwiftPath = join(dir, "coord_test.swift");
+    const testBinPath = join(dir, "coord_test");
+
+    const driver = `
+import Foundation
+
+${match[0]}
+
+let coord = SkydiveCaptureCoordinator()
+
+// 1. No display available -> failStart resets state -> retry succeeds
+guard let gen1 = coord.beginStart(consumer: "skydive") else { fatalError("Expected gen1") }
+assert(coord.isCurrent(gen1))
+assert(coord.failStart(gen: gen1, consumer: "skydive"))
+assert(!coord.isCurrent(gen1))
+let snap1 = coord.snapshot()
+assert(!snap1.isActive && snap1.consumers.isEmpty)
+guard let gen2 = coord.beginStart(consumer: "skydive") else { fatalError("Expected retry gen2 after no-display") }
+
+// 2. Startup throw -> failStart resets state -> retry succeeds
+assert(coord.failStart(gen: gen2, consumer: "skydive"))
+guard let gen3 = coord.beginStart(consumer: "skydive") else { fatalError("Expected retry gen3 after throw") }
+
+// 3. Stop while capture is still starting -> late failStart must not clobber newer consumer
+assert(coord.stop(consumer: "skydive"))
+assert(!coord.isCurrent(gen3))
+guard let gen4 = coord.beginStart(consumer: "other") else { fatalError("Expected gen4") }
+assert(!coord.failStart(gen: gen3, consumer: "skydive"), "Stale failure must not invalidate newer generation")
+assert(coord.isCurrent(gen4))
+
+// 4. Multiple consumers sharing capture
+assert(coord.beginStart(consumer: "preview") == nil, "Second consumer must reuse active stream")
+assert(!coord.stop(consumer: "other"), "Stopping one consumer must keep stream active for preview")
+assert(coord.snapshot().isActive)
+assert(coord.stop(consumer: "preview"), "Stopping last consumer must release stream")
+assert(!coord.snapshot().isActive)
+
+print("SWIFT_COORDINATOR_OK")
+`;
+
+    try {
+      writeFileSync(testSwiftPath, driver, "utf8");
+      const cacheDir = join(dir, "module-cache");
+      execFileSync("swiftc", ["-module-cache-path", cacheDir, testSwiftPath, "-o", testBinPath], {
+        encoding: "utf8",
+        env: { ...process.env, CLANG_MODULE_CACHE_PATH: cacheDir }
+      });
+      const out = execFileSync(testBinPath, [], { encoding: "utf8" });
+      assert.match(out, /SWIFT_COORDINATOR_OK/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

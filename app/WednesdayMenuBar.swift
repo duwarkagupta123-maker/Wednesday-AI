@@ -1062,36 +1062,84 @@ private func hotKeyHandler(
   return noErr
 }
 
+final class SkydiveCaptureCoordinator {
+  private let lock = NSLock()
+  private var isActive = false
+  private var generation: UInt64 = 0
+  private var activeConsumers: Set<String> = []
+
+  func beginStart(consumer: String) -> UInt64? {
+    lock.lock()
+    defer { lock.unlock() }
+    activeConsumers.insert(consumer)
+    if isActive {
+      return nil
+    }
+    isActive = true
+    generation &+= 1
+    return generation
+  }
+
+  func isCurrent(_ gen: UInt64) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return isActive && generation == gen
+  }
+
+  func failStart(gen: UInt64, consumer: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard isActive && generation == gen else {
+      return false
+    }
+    activeConsumers.remove(consumer)
+    isActive = false
+    generation &+= 1
+    return true
+  }
+
+  func stop(consumer: String) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    activeConsumers.remove(consumer)
+    guard activeConsumers.isEmpty else {
+      return false
+    }
+    isActive = false
+    generation &+= 1
+    return true
+  }
+
+  func snapshot() -> (isActive: Bool, generation: UInt64, consumers: Set<String>) {
+    lock.lock()
+    defer { lock.unlock() }
+    return (isActive, generation, activeConsumers)
+  }
+}
+
 @available(macOS 12.3, *)
 final class SkydiveScreenStream: NSObject, SCStreamOutput {
   private var stream: SCStream?
   private let queue = DispatchQueue(label: "com.wednesday.skydive.screen", qos: .utility)
-  private let stateLock = NSLock()
+  private let streamLock = NSLock()
+  private let coordinator = SkydiveCaptureCoordinator()
   private let ciContext = CIContext()
   private let framePath = "/tmp/wednesday-skydive-frame.png"
   private var lastWriteAt: TimeInterval = 0
-  private var isActive = false
-  private var captureGeneration: UInt64 = 0
-  private var activeConsumers: Set<String> = []
 
   func start(consumer: String = "skydive", fps: Double = 2.0, width: Int = 1280, height: Int = 720, displayIndex: Int = 0, onError: ((String) -> Void)? = nil) {
-    stateLock.lock()
-    activeConsumers.insert(consumer)
-    if isActive {
-      stateLock.unlock()
+    guard let gen = coordinator.beginStart(consumer: consumer) else {
       return
     }
-    isActive = true
-    captureGeneration &+= 1
-    let gen = captureGeneration
-    stateLock.unlock()
 
     Task {
       do {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard self.isGenerationCurrent(gen) else { return }
+        guard self.coordinator.isCurrent(gen) else { return }
         guard !content.displays.isEmpty else {
-          onError?("No display available for ScreenCaptureKit.")
+          if self.coordinator.failStart(gen: gen, consumer: consumer) {
+            onError?("No display available for ScreenCaptureKit.")
+          }
           return
         }
         let clampedIdx = max(0, min(displayIndex, content.displays.count - 1))
@@ -1106,21 +1154,21 @@ final class SkydiveScreenStream: NSObject, SCStreamOutput {
 
         let scStream = SCStream(filter: filter, configuration: config, delegate: nil)
         try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        guard self.isGenerationCurrent(gen) else { return }
+        guard self.coordinator.isCurrent(gen) else { return }
         try await scStream.startCapture()
 
-        self.stateLock.lock()
-        let stillCurrent = self.isActive && self.captureGeneration == gen
+        self.streamLock.lock()
+        let stillCurrent = self.coordinator.isCurrent(gen)
         if stillCurrent {
           self.stream = scStream
         }
-        self.stateLock.unlock()
+        self.streamLock.unlock()
 
         if !stillCurrent {
           try? await scStream.stopCapture()
         }
       } catch {
-        if self.isGenerationCurrent(gen) {
+        if self.coordinator.failStart(gen: gen, consumer: consumer) {
           onError?("ScreenCaptureKit unavailable: \(error.localizedDescription)")
         }
       }
@@ -1128,17 +1176,13 @@ final class SkydiveScreenStream: NSObject, SCStreamOutput {
   }
 
   func stop(consumer: String = "skydive") {
-    stateLock.lock()
-    activeConsumers.remove(consumer)
-    guard activeConsumers.isEmpty else {
-      stateLock.unlock()
+    guard coordinator.stop(consumer: consumer) else {
       return
     }
-    isActive = false
-    captureGeneration &+= 1
+    streamLock.lock()
     let existing = stream
     stream = nil
-    stateLock.unlock()
+    streamLock.unlock()
 
     if let s = existing {
       s.stopCapture { _ in }
@@ -1146,18 +1190,9 @@ final class SkydiveScreenStream: NSObject, SCStreamOutput {
     try? FileManager.default.removeItem(atPath: framePath)
   }
 
-  private func isGenerationCurrent(_ gen: UInt64) -> Bool {
-    stateLock.lock()
-    defer { stateLock.unlock() }
-    return isActive && captureGeneration == gen
-  }
-
   func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-    stateLock.lock()
-    let active = isActive
-    let gen = captureGeneration
-    stateLock.unlock()
-    guard active, type == .screen else { return }
+    let snap = coordinator.snapshot()
+    guard snap.isActive, type == .screen else { return }
 
     let now = Date().timeIntervalSince1970
     if now - lastWriteAt < 0.45 { return }
@@ -1168,7 +1203,7 @@ final class SkydiveScreenStream: NSObject, SCStreamOutput {
     guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent) else { return }
     let rep = NSBitmapImageRep(cgImage: cgImage)
     guard let pngData = rep.representation(using: .png, properties: [:]) else { return }
-    guard isGenerationCurrent(gen) else { return }
+    guard coordinator.isCurrent(snap.generation) else { return }
     try? pngData.write(to: URL(fileURLWithPath: framePath), options: .atomic)
   }
 }
@@ -1691,8 +1726,26 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     sendSkydiveMessage(["type": "stop"])
     try? skydiveStdin?.close()
     skydiveStdin = nil
-    skydiveProcess?.terminate()
+    let proc = skydiveProcess
     skydiveProcess = nil
+    if let proc = proc, proc.isRunning {
+      DispatchQueue.global(qos: .utility).async {
+        let deadline = Date().addingTimeInterval(0.4)
+        while proc.isRunning && Date() < deadline {
+          Thread.sleep(forTimeInterval: 0.02)
+        }
+        if proc.isRunning {
+          proc.terminate()
+          let killDeadline = Date().addingTimeInterval(0.2)
+          while proc.isRunning && Date() < killDeadline {
+            Thread.sleep(forTimeInterval: 0.02)
+          }
+          if proc.isRunning {
+            kill(proc.processIdentifier, SIGKILL)
+          }
+        }
+      }
+    }
     skydiveBuffer.removeAll()
     skydiveOverlay.highlight(rect: nil)
     skydiveHud.hide()
