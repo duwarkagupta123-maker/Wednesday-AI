@@ -11,6 +11,7 @@ describe("extractWakeCommand", () => {
   it("extracts command after wake word including punctuation and phonetic variants", () => {
     assert.equal(extractWakeCommand("Hey Lucky, chrome khol"), "chrome khol");
     assert.equal(extractWakeCommand("Lucky volume 40% kar"), "volume 40% kar");
+    assert.equal(extractWakeCommand("Hey Jarvis, chrome khol"), "chrome khol");
     assert.equal(extractWakeCommand("Hey Wednesday, chrome khol"), "chrome khol");
     assert.equal(extractWakeCommand("Wednesday volume 40% kar"), "volume 40% kar");
     assert.equal(extractWakeCommand("He wins, D. Open Chrome."), "Open Chrome.");

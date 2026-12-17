@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { rmSync, existsSync, readFileSync, statSync } from "node:fs";
 import { detectVoiceCapabilities } from "./voice-capabilities.mjs";
 
-const DEFAULT_TRAILING_SILENCE_MS = 1050;
+const DEFAULT_TRAILING_SILENCE_MS = 1200;
 const DEFAULT_MIN_SPEECH_MS = 250;
 const DEFAULT_MAX_RECORD_SECONDS = 30;
 const DEFAULT_VAD_THRESHOLD = "2%";
@@ -55,7 +55,7 @@ export class VoiceListener {
       parseBoundedNumber(process.env["WEDNESDAY_MAX_RECORD_SECONDS"], DEFAULT_MAX_RECORD_SECONDS, 4, 120);
     this.#trailingSilenceMs =
       opts.trailingSilenceMs ??
-      parseBoundedNumber(process.env["WEDNESDAY_VAD_SILENCE_MS"], DEFAULT_TRAILING_SILENCE_MS, 500, 3000);
+      parseBoundedNumber(process.env["LUCKY_VAD_SILENCE_MS"] ?? process.env["WEDNESDAY_VAD_SILENCE_MS"], DEFAULT_TRAILING_SILENCE_MS, 500, 3000);
     this.#minSpeechMs =
       opts.minSpeechMs ??
       parseBoundedNumber(process.env["WEDNESDAY_MIN_SPEECH_MS"], DEFAULT_MIN_SPEECH_MS, 100, 1500);

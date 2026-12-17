@@ -181,7 +181,7 @@ final class WakeWordDetector {
   private var preRollBuffers: [AVAudioPCMBuffer] = []
   private let maxPreRollBuffers = 24
 
-  init(wakeWords: [String] = ["hey lucky", "ok lucky", "okay lucky", "lucky"]) {
+  init(wakeWords: [String] = ["hey lucky", "ok lucky", "okay lucky", "lucky", "hey jarvis", "ok jarvis", "okay jarvis", "jarvis"]) {
     self.wakeWords = wakeWords
   }
 
@@ -370,7 +370,7 @@ final class WakeWordDetector {
                 return
               }
               self.inlineDebounceTimer?.invalidate()
-              let vadDelay = max(0.9, min(3.0, (Double(ProcessInfo.processInfo.environment["WEDNESDAY_VAD_SILENCE_MS"] ?? "") ?? 1050.0) / 1000.0))
+              let vadDelay = max(0.9, min(3.0, (Double(ProcessInfo.processInfo.environment["LUCKY_VAD_SILENCE_MS"] ?? ProcessInfo.processInfo.environment["WEDNESDAY_VAD_SILENCE_MS"] ?? "") ?? 1200.0) / 1000.0))
               self.inlineDebounceTimer = Timer.scheduledTimer(withTimeInterval: vadDelay, repeats: false) { [weak self] _ in
                 guard let self = self, self.isListening else { return }
                 let finalCmd = self.pendingInlineCommand
@@ -395,7 +395,7 @@ final class WakeWordDetector {
                 return
               }
               self.inlineDebounceTimer?.invalidate()
-              let vadDelay = max(0.9, min(3.0, (Double(ProcessInfo.processInfo.environment["WEDNESDAY_VAD_SILENCE_MS"] ?? "") ?? 1050.0) / 1000.0))
+              let vadDelay = max(0.9, min(3.0, (Double(ProcessInfo.processInfo.environment["LUCKY_VAD_SILENCE_MS"] ?? ProcessInfo.processInfo.environment["WEDNESDAY_VAD_SILENCE_MS"] ?? "") ?? 1200.0) / 1000.0))
               self.inlineDebounceTimer = Timer.scheduledTimer(withTimeInterval: vadDelay, repeats: false) { [weak self] _ in
                 guard let self = self, self.isListening else { return }
                 let finalCmd = self.pendingInlineCommand
@@ -1471,7 +1471,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   private var commandBar: CommandBarController!
   private let speechListener = LiveSpeechListener()
   private let wakeDetector = WakeWordDetector()
-  private let bargeInDetector = WakeWordDetector(wakeWords: ["hey lucky", "lucky", "stop", "wait", "ruko", "bas", "cancel"])
+  private let bargeInDetector = WakeWordDetector(wakeWords: ["hey lucky", "lucky", "hey jarvis", "jarvis", "stop", "wait", "ruko", "bas", "cancel"])
   private let warmTts = WarmTtsClient()
   private var wakeToggleItem: NSMenuItem!
   private var stopScreenAssistItem: NSMenuItem!
@@ -1546,7 +1546,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     let menu = NSMenu()
     menu.addItem(makeItem("Speak Command (⌥+M)", action: #selector(triggerVoiceCommand), key: "m"))
     menu.addItem(makeItem("Type Command (⌥+Space)", action: #selector(toggleCommandBar), key: " "))
-    wakeToggleItem = makeItem("Wake Word: Lucky (⌥+W)", action: #selector(toggleWakeWord), key: "w")
+    wakeToggleItem = makeItem("Wake Word: Lucky / Jarvis (⌥+W)", action: #selector(toggleWakeWord), key: "w")
     wakeToggleItem.state = .on
     menu.addItem(wakeToggleItem)
     menu.addItem(NSMenuItem.separator())
@@ -1860,7 +1860,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
 
   private func listenSkydiveLoop() {
     guard isSkydiveActive, !isSkydivePaused else { return }
-    let vadEndSeconds = max(0.9, min(3.0, (Double(ProcessInfo.processInfo.environment["WEDNESDAY_VAD_SILENCE_MS"] ?? "") ?? 1050.0) / 1000.0))
+    let vadEndSeconds = max(0.9, min(3.0, (Double(ProcessInfo.processInfo.environment["LUCKY_VAD_SILENCE_MS"] ?? ProcessInfo.processInfo.environment["WEDNESDAY_VAD_SILENCE_MS"] ?? "") ?? 1200.0) / 1000.0))
     speechListener.start(
       initialIdleSeconds: 12.0,
       endOfSpeechSeconds: vadEndSeconds,
@@ -2051,7 +2051,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     commandBar.hide()
     orbController.apply(state: "listening", text: "Listening...")
 
-    let vadEndSeconds = max(0.9, min(3.0, (Double(ProcessInfo.processInfo.environment["WEDNESDAY_VAD_SILENCE_MS"] ?? "") ?? 1050.0) / 1000.0))
+    let vadEndSeconds = max(0.9, min(3.0, (Double(ProcessInfo.processInfo.environment["LUCKY_VAD_SILENCE_MS"] ?? ProcessInfo.processInfo.environment["WEDNESDAY_VAD_SILENCE_MS"] ?? "") ?? 1200.0) / 1000.0))
     speechListener.start(
       initialIdleSeconds: 5.0,
       endOfSpeechSeconds: vadEndSeconds,
