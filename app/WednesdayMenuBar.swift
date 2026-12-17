@@ -1070,16 +1070,18 @@ final class SkydiveScreenStream: NSObject, SCStreamOutput {
   private var lastWriteAt: TimeInterval = 0
   private var isActive = false
 
-  func start(fps: Double = 2.0, width: Int = 1280, height: Int = 720, onError: ((String) -> Void)? = nil) {
+  func start(fps: Double = 2.0, width: Int = 1280, height: Int = 720, displayIndex: Int = 0, onError: ((String) -> Void)? = nil) {
     stop()
     isActive = true
     Task {
       do {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        guard let display = content.displays.first else {
+        guard !content.displays.isEmpty else {
           onError?("No display available for ScreenCaptureKit.")
           return
         }
+        let clampedIdx = max(0, min(displayIndex, content.displays.count - 1))
+        let display = content.displays[clampedIdx]
         let filter = SCContentFilter(display: display, excludingWindows: [])
         let config = SCStreamConfiguration()
         config.width = width
@@ -1152,11 +1154,12 @@ final class SkydiveOverlayController {
   }
 
   func highlight(rect: NSRect?) {
-    guard let rect = rect, let screenHeight = NSScreen.main?.frame.height else {
+    // Global CGEvent top-left Y converts to AppKit bottom-left Y using the PRIMARY screen height across all monitors
+    guard let rect = rect, let primaryHeight = NSScreen.screens.first?.frame.height else {
       panel.orderOut(nil)
       return
     }
-    let flippedY = screenHeight - rect.origin.y - rect.size.height
+    let flippedY = primaryHeight - rect.origin.y - rect.size.height
     let frame = NSRect(x: rect.origin.x, y: flippedY, width: rect.size.width, height: rect.size.height)
     panel.setFrame(frame, display: true)
     boxView.frame = NSRect(origin: .zero, size: frame.size)
@@ -1394,6 +1397,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   private var isSkydiveActive = false
   private var isSkydivePaused = false
   private var isSkydiveAgentControlling = false
+  private var lastMouseTakeoverPoint: NSPoint?
   private var skydiveProcess: Process?
   private var skydiveStdin: FileHandle?
   private var skydiveBuffer = Data()
@@ -1499,9 +1503,27 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
       }
     }
 
-    NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-      guard let self = self, self.isSkydiveActive, !self.isSkydivePaused else { return }
+    NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .mouseMoved, .leftMouseDragged, .rightMouseDragged]) { [weak self] event in
+      guard let self = self, self.isSkydiveActive, !self.isSkydivePaused, self.isSkydiveAgentControlling else {
+        self?.lastMouseTakeoverPoint = nil
+        return
+      }
+      // Ignore synthetic events tagged by Wednesday
+      if let cg = event.cgEvent, cg.getIntegerValueField(.eventSourceUserData) == 0x5745444E {
+        return
+      }
+      if event.type == .mouseMoved {
+        let loc = NSEvent.mouseLocation
+        if let prev = self.lastMouseTakeoverPoint {
+          let dist = hypot(loc.x - prev.x, loc.y - prev.y)
+          if dist < 12.0 { return }
+        } else {
+          self.lastMouseTakeoverPoint = loc
+          return
+        }
+      }
       DispatchQueue.main.async {
+        self.lastMouseTakeoverPoint = nil
         self.sendSkydiveMessage(["type": "manual_takeover"])
       }
     }

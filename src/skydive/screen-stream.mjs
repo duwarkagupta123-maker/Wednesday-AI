@@ -64,15 +64,19 @@ export class SkydiveScreenContext {
   }
 
   /**
-   * Query connected displays with bounds and Retina backingScaleFactor.
+   * Query connected displays in CoreGraphics global top-left coordinates (supports negative origins)
+   * paired with Retina backingScaleFactor.
    * @returns {Promise<readonly { index: number, x: number, y: number, width: number, height: number, scale: number }[]>}
    */
   async getDisplays() {
     try {
       const swiftCode = [
         "import AppKit",
+        "import CoreGraphics",
         "for (idx, scr) in NSScreen.screens.enumerated() {",
-        '  print("\\(idx):\\(Int(scr.frame.origin.x)),\\(Int(scr.frame.origin.y)),\\(Int(scr.frame.width))x\\(Int(scr.frame.height))@\\(scr.backingScaleFactor)")',
+        '  let id = (scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) ?? CGMainDisplayID()',
+        "  let b = CGDisplayBounds(id)",
+        '  print("\\(idx):\\(Int(b.origin.x)),\\(Int(b.origin.y)),\\(Int(b.size.width))x\\(Int(b.size.height))@\\(scr.backingScaleFactor)")',
         "}"
       ].join("\n");
       const out = await this.#runCommand("swift", ["-e", swiftCode]);
@@ -114,27 +118,40 @@ export class SkydiveScreenContext {
   }
 
   /**
-   * Map a global point (x, y) to the monitor it belongs to and compute Retina pixel coordinates.
+   * Map a global CoreGraphics point (x, y) — including negative secondary-monitor origins —
+   * to the monitor it belongs to and compute local + Retina pixel coordinates.
    * @param {number} x
    * @param {number} y
    * @param {readonly { index: number, x?: number, y?: number, width: number, height: number, scale: number }[]} displays
-   * @returns {{ valid: boolean, displayIndex: number, scale: number, retinaX: number, retinaY: number }}
+   * @returns {{ valid: boolean, displayIndex: number, scale: number, localX: number, localY: number, retinaX: number, retinaY: number }}
    */
   mapToDisplay(x, y, displays) {
     for (const d of displays) {
       const dx = d.x ?? 0;
       const dy = d.y ?? 0;
       if (x >= dx && x < dx + d.width && y >= dy && y < dy + d.height) {
+        const localX = Math.round(x - dx);
+        const localY = Math.round(y - dy);
         return {
           valid: true,
           displayIndex: d.index,
           scale: d.scale,
-          retinaX: Math.round((x - dx) * d.scale),
-          retinaY: Math.round((y - dy) * d.scale)
+          localX,
+          localY,
+          retinaX: Math.round(localX * d.scale),
+          retinaY: Math.round(localY * d.scale)
         };
       }
     }
-    return { valid: false, displayIndex: -1, scale: 1, retinaX: Math.round(x), retinaY: Math.round(y) };
+    return {
+      valid: false,
+      displayIndex: -1,
+      scale: 1,
+      localX: Math.round(x),
+      localY: Math.round(y),
+      retinaX: Math.round(x),
+      retinaY: Math.round(y)
+    };
   }
 
   /**

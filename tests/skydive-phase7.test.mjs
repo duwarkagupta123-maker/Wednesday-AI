@@ -137,8 +137,9 @@ describe("Phase 7 — Skydive Stability, Cancellation, Verification & Multi-Disp
     const uncSession = makePhase7Session({ verifyStatus: "uncertain" });
     uncSession.session.start();
     const resUnc = await uncSession.session.handleUserInput("Open Chrome");
-    assert.equal(resUnc.ok, true);
-    assert.match(resUnc.message, /Verification uncertain/);
+    assert.equal(resUnc.ok, false);
+    assert.equal(resUnc.results[0]?.data?.verification, "uncertain");
+    assert.match(resUnc.message, /unverified/i);
   });
 
   it("maps multi-display Retina coordinates and skips redundant Vision calls on unchanged frames", async () => {
@@ -208,5 +209,118 @@ describe("Phase 7 — Skydive Stability, Cancellation, Verification & Multi-Disp
     const t2 = tc.beginTask("b");
     assert.equal(tc.isCurrent(t1.taskId, t1.signal), false);
     assert.equal(tc.isCurrent(t2.taskId, t2.signal), true);
+  });
+
+  it("cancels preliminary speech actions on manual takeover, replacement task, and stop, and prevents duplicate execution", async () => {
+    let prelimAborted = false;
+    let execCount = 0;
+
+    const { session } = makePhase7Session({
+      runCommand: async (cmd, args, timeoutMs, signal) => {
+        execCount += 1;
+        return new Promise((resolve) => {
+          const onAbort = () => {
+            prelimAborted = true;
+            resolve({ code: 130, stdout: "", stderr: "Aborted" });
+          };
+          if (signal?.aborted) return onAbort();
+          signal?.addEventListener("abort", onAbort, { once: true });
+          setTimeout(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve({ code: 0, stdout: "", stderr: "" });
+          }, 80);
+        });
+      }
+    });
+
+    session.start();
+
+    // 1. Manual takeover cancels in-flight preliminary action via AbortSignal
+    const prelim1 = session.handlePartialSpeech("Open Chrome and search");
+    await new Promise((r) => setTimeout(r, 15));
+    session.onManualTakeover();
+    const res1 = await prelim1;
+    assert.equal(prelimAborted, true);
+    assert.equal(res1?.ok, false);
+    assert.match(res1?.message ?? "", /cancelled/i);
+
+    // 2. Replacement task cancels in-flight preliminary action
+    prelimAborted = false;
+    session.resume();
+    const prelim2 = session.handlePartialSpeech("Open Safari and check");
+    await new Promise((r) => setTimeout(r, 15));
+    const replacement = await session.handleUserInput("Open Chrome");
+    await prelim2;
+    assert.equal(prelimAborted, true);
+    assert.equal(replacement.ok, true);
+
+    // 3. Duplicate prevention when final transcript arrives after completed preliminary open_app
+    const beforeCount = execCount;
+    const dupSession = makePhase7Session({
+      runCommand: async () => {
+        execCount += 1;
+        return { code: 0, stdout: "", stderr: "" };
+      }
+    });
+    dupSession.session.start();
+    const donePrelim = await dupSession.session.handlePartialSpeech("Open Chrome and");
+    assert.equal(donePrelim?.ok, true);
+    const afterPrelimCount = execCount;
+    assert.equal(afterPrelimCount - beforeCount, 1);
+    await dupSession.session.handleUserInput("Open Chrome");
+    assert.equal(execCount, afterPrelimCount);
+  });
+
+  it("maps negative secondary-display coordinates with Retina scaling accurately", async () => {
+    const ctx = new SkydiveScreenContext({
+      runCommand: async (cmd) => {
+        if (cmd === "swift") {
+          return {
+            code: 0,
+            stdout: "0:0,0,1470x956@2.0\n1:-1920,0,1920x1080@1.0\n",
+            stderr: ""
+          };
+        }
+        return { code: 0, stdout: "", stderr: "" };
+      }
+    });
+
+    const displays = await ctx.getDisplays();
+    assert.equal(displays.length, 2);
+
+    const mappedLeft = ctx.mapToDisplay(-400, 150, displays);
+    assert.equal(mappedLeft.valid, true);
+    assert.equal(mappedLeft.displayIndex, 1);
+    assert.equal(mappedLeft.scale, 1);
+    assert.equal(mappedLeft.localX, 1520);
+    assert.equal(mappedLeft.localY, 150);
+    assert.equal(mappedLeft.retinaX, 1520);
+    assert.equal(mappedLeft.retinaY, 150);
+  });
+
+  it("stops cleanly and suppresses late emissions after session shutdown", async () => {
+    const { session, events } = makePhase7Session({
+      runCommand: async (_cmd, _args, _timeoutMs, signal) =>
+        new Promise((resolve) => {
+          const timer = setTimeout(() => resolve({ code: 0, stdout: "", stderr: "" }), 80);
+          signal?.addEventListener("abort", () => {
+            clearTimeout(timer);
+            resolve({ code: 130, stdout: "", stderr: "Aborted" });
+          });
+        })
+    });
+
+    session.start();
+    const pending = session.handleUserInput("Open Chrome");
+    await new Promise((r) => setTimeout(r, 15));
+    session.stop();
+
+    const eventCountAtStop = events.length;
+    const res = await pending;
+    assert.equal(res.stale, true);
+
+    const afterStop = await session.handleUserInput("Open Chrome");
+    assert.equal(afterStop.ok, false);
+    assert.equal(events.length, eventCountAtStop);
   });
 });

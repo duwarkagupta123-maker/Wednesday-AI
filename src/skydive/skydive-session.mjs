@@ -45,6 +45,8 @@ export class SkydiveSession {
   #state = "idle";
   /** @type {boolean} */
   #paused = false;
+  /** @type {boolean} */
+  #stopped = true;
   /** @type {Set<string>} */
   #executedPreliminary = new Set();
 
@@ -85,27 +87,29 @@ export class SkydiveSession {
    * Start Skydive session and enter listening state.
    */
   start() {
+    this.#stopped = false;
     this.#paused = false;
     this.#executedPreliminary.clear();
     this.#emit({ state: "listening", text: "Skydive active — speak or type anytime.", agentControlling: false });
   }
 
   /**
-   * Stop Skydive session immediately, aborting any active task and returning to idle.
+   * Stop Skydive session immediately, aborting all tasks/preliminary actions and returning to idle.
    */
   stop() {
-    this.#taskController.cancelActive("Session stopped.");
+    this.#stopped = true;
+    this.#taskController.cancelAll("Session stopped.");
     this.#paused = false;
     this.#executedPreliminary.clear();
     this.#emit({ state: "idle", text: "", agentControlling: false });
   }
 
   /**
-   * Pause session and abort any pending computer actions immediately.
+   * Pause session and abort any pending main or preliminary actions immediately.
    * @param {string} [reason]
    */
   pause(reason = "Paused — you have manual control.") {
-    this.#taskController.cancelActive(reason);
+    this.#taskController.cancelAll(reason);
     this.#paused = true;
     this.#emit({ state: "paused", text: reason, agentControlling: false });
   }
@@ -114,6 +118,9 @@ export class SkydiveSession {
    * Resume a paused session into listening state.
    */
   resume() {
+    if (this.#stopped) {
+      return;
+    }
     this.#paused = false;
     this.#emit({ state: "listening", text: "Resumed — listening...", agentControlling: false });
   }
@@ -122,30 +129,33 @@ export class SkydiveSession {
    * Triggered automatically when user manually moves mouse or presses keys.
    */
   onManualTakeover() {
-    if (this.#state === "idle" || this.#state === "paused") {
+    if (this.#stopped || this.#state === "idle" || this.#state === "paused") {
       return;
     }
     this.pause("Manual control detected — Wednesday stepped back.");
   }
 
   /**
-   * Interrupt current plan/TTS immediately and prepare for new user input.
+   * Interrupt current plan/preliminary/TTS immediately and prepare for new user input.
    * @param {string} [reason]
    */
   interrupt(reason = "Interrupted — listening...") {
-    this.#taskController.cancelActive(reason);
+    if (this.#stopped) {
+      return;
+    }
+    this.#taskController.cancelAll(reason);
     this.#paused = false;
     this.#emit({ state: "interrupted", text: reason, agentControlling: false });
     this.#emit({ state: "listening", text: "Listening...", agentControlling: false });
   }
 
   /**
-   * Handle streaming partial speech and execute safe preliminary steps early.
+   * Handle streaming partial speech and execute safe preliminary steps with their own AbortController.
    * @param {string} partialText
    * @returns {Promise<import("../core/types.mjs").ActionResult | null>}
    */
   async handlePartialSpeech(partialText) {
-    if (this.#paused || this.#state === "idle") {
+    if (this.#stopped || this.#paused || this.#state === "idle") {
       return null;
     }
     const intent = extractPreliminarySafeIntent(partialText);
@@ -160,18 +170,37 @@ export class SkydiveSession {
     if (!handler || handler.riskLevel !== "safe") {
       return null;
     }
+
+    const { prelimId, signal } = this.#taskController.beginPreliminary();
+    const prelimRunner = SkydiveTaskController.wrapCommandRunner(this.#runCommand, signal);
     this.#executedPreliminary.add(key);
+
     this.#emit({
       state: "acting",
       text: `Starting early: ${intent.action} (${JSON.stringify(intent.params)})`,
       currentAction: intent.action,
       agentControlling: true
     });
-    const result = await this.#executeSingle(intent, this.#runCommand);
-    if (!this.#paused) {
-      this.#emit({ state: "listening", text: partialText, agentControlling: false });
+
+    try {
+      const result = await this.#executeSingle(intent, prelimRunner);
+      if (!this.#taskController.isPreliminaryCurrent(prelimId, signal) || this.#paused || this.#stopped) {
+        this.#executedPreliminary.delete(key);
+        return { ok: false, message: "Preliminary action cancelled." };
+      }
+      this.#taskController.finishPreliminary(prelimId);
+      if (!result.ok) {
+        this.#executedPreliminary.delete(key);
+      }
+      if (!this.#paused && !this.#stopped) {
+        this.#emit({ state: "listening", text: partialText, agentControlling: false });
+      }
+      return result;
+    } catch {
+      this.#taskController.finishPreliminary(prelimId);
+      this.#executedPreliminary.delete(key);
+      return null;
     }
-    return result;
   }
 
   /**
@@ -182,8 +211,8 @@ export class SkydiveSession {
    */
   async handleUserInput(input) {
     const clean = input.trim();
-    if (!clean) {
-      return { ok: false, message: "", results: [], metrics: {} };
+    if (!clean || this.#stopped) {
+      return { ok: false, stale: this.#stopped, message: "", results: [], metrics: {} };
     }
 
     const { taskId, signal } = this.#taskController.beginTask(clean);
@@ -338,9 +367,9 @@ export class SkydiveSession {
           if (verification.status === "uncertain") {
             completedSteps.push(`${intent.action} (unverified)`);
             results.push({
-              ok: true,
-              message: `${res.message} (${verification.reason})`,
-              data: { verification: "uncertain" }
+              ok: false,
+              message: `Executed '${intent.action}', but outcome is unverified: ${verification.reason}`,
+              data: { verification: "uncertain", executed: true }
             });
             continue;
           }
@@ -422,7 +451,11 @@ export class SkydiveSession {
    * @param {Record<string, unknown>} payload
    */
   #emit(payload) {
-    this.#state = /** @type {SkydiveState} */ (payload["state"] ?? this.#state);
+    const nextState = /** @type {SkydiveState} */ (payload["state"] ?? this.#state);
+    if (this.#stopped && nextState !== "idle") {
+      return;
+    }
+    this.#state = nextState;
     this.#onEvent({ targetRect: null, ...payload });
   }
 }

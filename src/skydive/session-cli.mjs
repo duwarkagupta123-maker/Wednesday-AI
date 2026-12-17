@@ -65,11 +65,12 @@ async function main() {
   });
 
   session.start();
+  let stopped = false;
 
   const rl = createInterface({ input: stdin, crlfDelay: Infinity });
   for await (const line of rl) {
     const trimmed = line.trim();
-    if (!trimmed) {
+    if (!trimmed || stopped) {
       continue;
     }
     let msg;
@@ -87,17 +88,19 @@ async function main() {
       void session
         .handleUserInput(msg.text)
         .then((res) => {
-          if (!res.stale && res.message) {
+          if (!stopped && !res.stale && res.message) {
             chatHistory.appendTurn(msg.text, res.message);
             emitJson({ type: "speak", text: res.message, taskId: res.taskId, metrics: res.metrics });
           }
         })
         .catch((err) => {
-          emitJson({
-            type: "event",
-            state: "error",
-            text: err instanceof Error ? err.message : "Skydive task error."
-          });
+          if (!stopped) {
+            emitJson({
+              type: "event",
+              state: "error",
+              text: err instanceof Error ? err.message : "Skydive task error."
+            });
+          }
         });
     } else if (type === "pause") {
       session.pause();
@@ -108,7 +111,9 @@ async function main() {
     } else if (type === "interrupt") {
       session.interrupt();
     } else if (type === "stop") {
+      stopped = true;
       session.stop();
+      rl.close();
       break;
     }
   }

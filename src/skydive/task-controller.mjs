@@ -1,24 +1,27 @@
 /**
- * TaskController manages unique Skydive task IDs, AbortController cancellation propagation,
- * stale-result rejection, and single-active-plan enforcement.
+ * TaskController manages unique Skydive task IDs, AbortController cancellation propagation
+ * for both main tasks and preliminary partial-speech actions, and stale-result rejection.
  * @module skydive/task-controller
  */
 
 /**
- * Coordinates cancellation and isolation of concurrent Skydive tasks.
+ * Coordinates cancellation and isolation of concurrent Skydive tasks and preliminary actions.
  */
 export class SkydiveTaskController {
   /** @type {number} */
   #seq = 0;
   /** @type {{ taskId: string, input: string, controller: AbortController } | null} */
   #active = null;
+  /** @type {{ prelimId: string, controller: AbortController } | null} */
+  #preliminary = null;
 
   /**
-   * Start a new task, immediately aborting any previous in-flight task.
+   * Start a new task, immediately aborting any previous main task and preliminary action.
    * @param {string} input
    * @returns {{ taskId: string, controller: AbortController, signal: AbortSignal }}
    */
   beginTask(input) {
+    this.cancelPreliminary("Replaced by full task.");
     if (this.#active) {
       this.#active.controller.abort(new Error("Task replaced by newer instruction."));
     }
@@ -30,7 +33,57 @@ export class SkydiveTaskController {
   }
 
   /**
-   * Cancel the active task immediately if one exists.
+   * Start a cancellable preliminary action lifecycle.
+   * @returns {{ prelimId: string, controller: AbortController, signal: AbortSignal }}
+   */
+  beginPreliminary() {
+    this.cancelPreliminary("Replaced by newer preliminary intent.");
+    this.#seq += 1;
+    const prelimId = `prelim-${this.#seq}-${Date.now()}`;
+    const controller = new AbortController();
+    this.#preliminary = { prelimId, controller };
+    return { prelimId, controller, signal: controller.signal };
+  }
+
+  /**
+   * Cancel any active preliminary action immediately.
+   * @param {string} [reason]
+   * @returns {string | null}
+   */
+  cancelPreliminary(reason = "Preliminary action cancelled.") {
+    if (!this.#preliminary) {
+      return null;
+    }
+    const { prelimId, controller } = this.#preliminary;
+    if (!controller.signal.aborted) {
+      controller.abort(new Error(reason));
+    }
+    this.#preliminary = null;
+    return prelimId;
+  }
+
+  /**
+   * Check whether a preliminary action is still active and un-aborted.
+   * @param {string} prelimId
+   * @param {AbortSignal} signal
+   * @returns {boolean}
+   */
+  isPreliminaryCurrent(prelimId, signal) {
+    return !signal.aborted && this.#preliminary?.prelimId === prelimId;
+  }
+
+  /**
+   * Mark a preliminary action finished.
+   * @param {string} prelimId
+   */
+  finishPreliminary(prelimId) {
+    if (this.#preliminary?.prelimId === prelimId) {
+      this.#preliminary = null;
+    }
+  }
+
+  /**
+   * Cancel the active main task immediately if one exists.
    * @param {string} [reason]
    * @returns {string | null} Cancelled taskId or null
    */
@@ -44,6 +97,15 @@ export class SkydiveTaskController {
     }
     this.#active = null;
     return taskId;
+  }
+
+  /**
+   * Cancel both active main task and any in-flight preliminary action.
+   * @param {string} [reason]
+   */
+  cancelAll(reason = "Cancelled.") {
+    this.cancelPreliminary(reason);
+    this.cancelActive(reason);
   }
 
   /**
