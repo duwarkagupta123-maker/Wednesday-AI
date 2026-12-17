@@ -23,6 +23,40 @@ const UI_VERIFY_ACTIONS = new Set([
   "interact_with_screen"
 ]);
 
+const SCREEN_ASSIST_ACTIONS = new Set([
+  "see_screen",
+  "screen_task",
+  "click_at",
+  "left_click",
+  "right_click",
+  "double_click",
+  "drag_and_drop",
+  "move_pointer",
+  "scroll_at",
+  "locate_screen_element",
+  "interact_with_screen",
+  "active_window"
+]);
+
+const SCREEN_REQUEST_PATTERN =
+  /\b(look at (?:my )?screen|what(?:'s| is) on (?:my )?screen|screen\s*(?:par|pe|dekh|dekho|kya)|explain this error|click (?:the |this )?|scroll (?:up|down)|fill (?:this |the )?form|help me complete|organize these files|find this file|submit button)\b/i;
+
+const STOP_SCREEN_ASSIST_PATTERN =
+  /^(?:stop\s+screen(?:\s+assistance|\s+capture|\s+watching)?|screen\s+(?:band|close|stop)\s*(?:kar|karo)?)$/i;
+
+/**
+ * Determine whether a user request requires automatic screen assistance.
+ * @param {string} input
+ * @param {readonly import("../core/types.mjs").ActionIntent[]} [intents]
+ * @returns {boolean}
+ */
+export function needsScreenAssistance(input, intents = []) {
+  if (SCREEN_REQUEST_PATTERN.test(input)) {
+    return true;
+  }
+  return intents.some((intent) => SCREEN_ASSIST_ACTIONS.has(intent.action));
+}
+
 /**
  * Stateful real-time Skydive computer-use session.
  */
@@ -49,6 +83,8 @@ export class SkydiveSession {
   #paused = false;
   /** @type {boolean} */
   #stopped = true;
+  /** @type {boolean} */
+  #screenAssistActive = false;
   /** @type {Set<string>} */
   #completedPreliminary = new Set();
   /** @type {string | null} */
@@ -90,29 +126,62 @@ export class SkydiveSession {
   }
 
   /**
-   * Start Skydive session and enter listening state.
+   * @returns {boolean}
+   */
+  isScreenAssistActive() {
+    return this.#screenAssistActive;
+  }
+
+  /**
+   * Stop screen assistance without ending the Lucky session or clearing conversation context.
+   */
+  stopScreenAssist() {
+    if (!this.#screenAssistActive) {
+      return;
+    }
+    this.#screenAssistActive = false;
+    this.#screenContext.cleanup?.();
+    if (!this.#stopped) {
+      this.#emit({
+        state: this.#paused ? "paused" : "listening",
+        text: "Screen assistance stopped.",
+        screenActive: false,
+        agentControlling: false
+      });
+    }
+  }
+
+  /**
+   * Start Lucky unified session and enter listening state.
    */
   start() {
     this.#stopped = false;
     this.#paused = false;
+    this.#screenAssistActive = false;
     this.#completedPreliminary.clear();
     this.#inFlightPreliminaryKey = null;
-    this.#emit({ state: "listening", text: "Skydive active — speak or type anytime.", agentControlling: false });
+    this.#emit({
+      state: "listening",
+      text: "Lucky active — speak or type anytime.",
+      screenActive: false,
+      agentControlling: false
+    });
   }
 
   /**
-   * Stop Skydive session immediately, aborting all tasks/preliminary actions, stopping TTS,
+   * Stop Lucky session immediately, aborting all tasks/preliminary actions, stopping TTS,
    * cleaning temporary screen resources, and returning to idle.
    */
   stop() {
     this.#stopped = true;
+    this.#screenAssistActive = false;
     this.#taskController.cancelAll("Session stopped.");
     this.#onStopSpeech();
     this.#screenContext.cleanup?.();
     this.#paused = false;
     this.#completedPreliminary.clear();
     this.#inFlightPreliminaryKey = null;
-    this.#emit({ state: "idle", text: "", agentControlling: false });
+    this.#emit({ state: "idle", text: "", screenActive: false, agentControlling: false });
   }
 
   /**
@@ -144,7 +213,7 @@ export class SkydiveSession {
     if (this.#stopped || this.#state === "idle" || this.#state === "paused") {
       return;
     }
-    this.pause("Manual control detected — Wednesday stepped back.");
+    this.pause("Manual control detected — Lucky stepped back.");
   }
 
   /**
@@ -232,6 +301,17 @@ export class SkydiveSession {
       return { ok: false, stale: this.#stopped, message: "", results: [], metrics: {} };
     }
 
+    if (STOP_SCREEN_ASSIST_PATTERN.test(clean)) {
+      this.stopScreenAssist();
+      return {
+        ok: true,
+        stale: false,
+        message: "Screen assistance stopped. Still listening.",
+        results: [{ ok: true, message: "Screen assistance stopped." }],
+        metrics: {}
+      };
+    }
+
     const { taskId, signal } = this.#taskController.beginTask(clean);
     const wrappedRunner = SkydiveTaskController.wrapCommandRunner(this.#runCommand, signal);
     this.#paused = false;
@@ -246,10 +326,18 @@ export class SkydiveSession {
         agentControlling: false
       });
 
-      const obs = await this.#screenContext.observe({
-        question: `User goal: "${clean}". Summarize the current screen state and relevant UI elements.`
-      });
-      if (!this.#taskController.isCurrent(taskId, signal) || this.#paused) {
+      const shouldObserveFirst = this.#screenAssistActive || SCREEN_REQUEST_PATTERN.test(clean);
+      if (shouldObserveFirst) {
+        this.#screenAssistActive = true;
+      }
+
+      const obs = shouldObserveFirst
+        ? await this.#screenContext.observe({
+            question: `User goal: "${clean}". Summarize the current screen state and relevant UI elements.`
+          })
+        : { ok: true, activeApp: "", windowTitle: "", summary: "", screenMs: 0 };
+
+      if (!this.#taskController.isCurrent(taskId, signal) || this.#paused || this.#stopped) {
         return { ok: false, stale: true, taskId, message: "Cancelled.", results: [], metrics: {} };
       }
 
@@ -258,7 +346,7 @@ export class SkydiveSession {
         taskId,
         currentTask: clean,
         activeApp: obs.activeApp,
-        text: `Planning (${obs.activeApp || "Desktop"})...`,
+        text: `Planning (${obs.activeApp || "Lucky"})...`,
         agentControlling: false
       });
 
@@ -269,8 +357,20 @@ export class SkydiveSession {
       const intents = await this.#brain.parse(contextualPrompt);
       const planMs = Math.round(performance.now() - planStart);
 
-      if (!this.#taskController.isCurrent(taskId, signal) || this.#paused) {
+      if (!this.#taskController.isCurrent(taskId, signal) || this.#paused || this.#stopped) {
         return { ok: false, stale: true, taskId, message: "Cancelled.", results: [], metrics: {} };
+      }
+
+      if (needsScreenAssistance(clean, intents) && !this.#screenAssistActive) {
+        this.#screenAssistActive = true;
+        this.#emit({
+          state: "planning",
+          taskId,
+          currentTask: clean,
+          text: "Activating screen assistance...",
+          screenActive: true,
+          agentControlling: false
+        });
       }
 
       if (intents.length === 0) {
@@ -473,6 +573,9 @@ export class SkydiveSession {
       return;
     }
     this.#state = nextState;
-    this.#onEvent({ targetRect: null, ...payload });
+    this.#onEvent({ targetRect: null, screenActive: this.#screenAssistActive, ...payload });
   }
 }
+
+/** Unified Lucky session alias (combines normal conversation + automatic screen assistance). */
+export const LuckySession = SkydiveSession;

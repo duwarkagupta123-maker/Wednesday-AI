@@ -20,7 +20,7 @@ function escapeAppleScript(value) {
  */
 export async function showMacosConfirmDialog(runCommand, promptMessage) {
   const safeMsg = escapeAppleScript(promptMessage);
-  const script = `display dialog "${safeMsg}" with title "Wednesday Safety Guard" buttons {"Cancel", "Allow"} default button "Cancel"`;
+  const script = `display dialog "${safeMsg}" with title "Lucky Safety Guard" buttons {"Cancel", "Allow"} default button "Cancel"`;
   const out = await runCommand("osascript", ["-e", script], 60_000);
   return out.code === 0 && out.stdout.includes("Allow");
 }

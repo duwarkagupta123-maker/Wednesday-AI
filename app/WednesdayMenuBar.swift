@@ -181,7 +181,7 @@ final class WakeWordDetector {
   private var preRollBuffers: [AVAudioPCMBuffer] = []
   private let maxPreRollBuffers = 24
 
-  init(wakeWords: [String] = ["hey wednesday", "ok wednesday", "okay wednesday", "wednesday", "hey jarvis", "jarvis"]) {
+  init(wakeWords: [String] = ["hey lucky", "ok lucky", "okay lucky", "lucky"]) {
     self.wakeWords = wakeWords
   }
 
@@ -950,8 +950,8 @@ final class CommandBarController: NSObject, NSTextFieldDelegate, NSWindowDelegat
     inputField.focusRingType = .none
     inputField.font = NSFont.systemFont(ofSize: 15, weight: .medium)
     inputField.textColor = .white
-    inputField.placeholderString = "Type command (Enter) or click 🎙️ / press ⌥+M..."
-    inputField.setAccessibilityLabel("Wednesday Command Input")
+    inputField.placeholderString = "Ask Lucky (Enter) or click 🎙️ / press ⌥+M..."
+    inputField.setAccessibilityLabel("Lucky Command Input")
 
     micButton = NSButton(frame: NSRect(x: width - 46, y: 8, width: 36, height: 36))
     micButton.title = "🎙️"
@@ -1290,7 +1290,7 @@ final class SkydiveHudController: NSObject {
     bg.layer?.borderWidth = 0.8
     bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
 
-    statusLabel = NSTextField(labelWithString: "SKYDIVE • LISTENING")
+    statusLabel = NSTextField(labelWithString: "LUCKY • LISTENING")
     statusLabel.frame = NSRect(x: 16, y: 34, width: width - 190, height: 18)
     statusLabel.font = NSFont.systemFont(ofSize: 12, weight: .bold)
     statusLabel.textColor = .systemCyan
@@ -1347,7 +1347,7 @@ final class SkydiveHudController: NSObject {
     }
     let ctrl = agentControlling ? "Agent Control" : "You Have Control"
     let appPart = activeApp.isEmpty ? "" : " • \(activeApp)"
-    statusLabel.stringValue = "SKYDIVE • \(state.uppercased())\(appPart) • \(ctrl)"
+    statusLabel.stringValue = "LUCKY • \(state.uppercased())\(appPart) • \(ctrl)"
     let progress = (completedCount + remainingCount) > 0 ? "[\(completedCount)/\(completedCount + remainingCount)] " : ""
     let line = currentTask.isEmpty ? text : "\(progress)\(currentTask) — \(text)"
     detailLabel.stringValue = line
@@ -1471,14 +1471,15 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   private var commandBar: CommandBarController!
   private let speechListener = LiveSpeechListener()
   private let wakeDetector = WakeWordDetector()
-  private let bargeInDetector = WakeWordDetector(wakeWords: ["hey jarvis", "jarvis", "hey wednesday", "wednesday", "stop", "wait", "ruko", "bas", "cancel"])
+  private let bargeInDetector = WakeWordDetector(wakeWords: ["hey lucky", "lucky", "stop", "wait", "ruko", "bas", "cancel"])
   private let warmTts = WarmTtsClient()
   private var wakeToggleItem: NSMenuItem!
-  private var skydiveToggleItem: NSMenuItem!
+  private var stopScreenAssistItem: NSMenuItem!
   private var skydivePauseItem: NSMenuItem!
   private var wakeEnabled = true
   private var isSkydiveActive = false
   private var isSkydivePaused = false
+  private var isScreenAssistActive = false
   private var isSkydiveAgentControlling = false
   private var lastMouseTakeoverPoint: NSPoint?
   private var skydiveProcess: Process?
@@ -1531,33 +1532,34 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
 
     statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     if let button = statusItem.button {
-      if let icon = NSImage(systemSymbolName: "waveform.circle.fill", accessibilityDescription: "Wednesday AI Assistant") {
+      if let icon = NSImage(systemSymbolName: "waveform.circle.fill", accessibilityDescription: "Lucky AI Assistant") {
         icon.isTemplate = true
         button.image = icon
         button.title = ""
       } else {
-        button.title = "W"
+        button.title = "L"
       }
-      button.setAccessibilityLabel("Wednesday AI Assistant")
-      button.toolTip = "Wednesday — ⌥+M to speak, ⌥+Space to type, ⌥+W for Wake Word"
+      button.setAccessibilityLabel("Lucky AI Assistant")
+      button.toolTip = "Lucky — ⌥+M to speak, ⌥+Space to type, ⌥+W for Wake Word"
     }
 
     let menu = NSMenu()
-    skydiveToggleItem = makeItem("Start Skydive Mode (⌥+S)", action: #selector(toggleSkydiveMode), key: "s")
-    menu.addItem(skydiveToggleItem)
-    skydivePauseItem = makeItem("Pause / Resume Skydive", action: #selector(toggleSkydivePause), key: "p")
-    skydivePauseItem.isEnabled = false
-    menu.addItem(skydivePauseItem)
-    menu.addItem(NSMenuItem.separator())
     menu.addItem(makeItem("Speak Command (⌥+M)", action: #selector(triggerVoiceCommand), key: "m"))
     menu.addItem(makeItem("Type Command (⌥+Space)", action: #selector(toggleCommandBar), key: " "))
-    wakeToggleItem = makeItem("Wake Word (Jarvis / Wednesday)", action: #selector(toggleWakeWord), key: "w")
+    wakeToggleItem = makeItem("Wake Word: Lucky (⌥+W)", action: #selector(toggleWakeWord), key: "w")
     wakeToggleItem.state = .on
     menu.addItem(wakeToggleItem)
+    menu.addItem(NSMenuItem.separator())
+    skydivePauseItem = makeItem("Pause / Resume Lucky", action: #selector(toggleSkydivePause), key: "p")
+    skydivePauseItem.isEnabled = false
+    menu.addItem(skydivePauseItem)
+    stopScreenAssistItem = makeItem("Stop Screen Assistance", action: #selector(stopScreenAssistance), key: "")
+    stopScreenAssistItem.isEnabled = false
+    menu.addItem(stopScreenAssistItem)
     menu.addItem(makeItem("Preview Orb", action: #selector(previewOrb), key: "o"))
     menu.addItem(NSMenuItem.separator())
     menu.addItem(makeItem("Cancel / Stop Speaking", action: #selector(stopAll), key: "x"))
-    menu.addItem(makeItem("Quit Wednesday", action: #selector(quitApp), key: "q"))
+    menu.addItem(makeItem("Quit Lucky", action: #selector(quitApp), key: "q"))
 
     statusItem.menu = menu
     registerHotKeys()
@@ -1652,7 +1654,29 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     }
   }
 
-  private func startSkydiveMode() {
+  @objc private func stopScreenAssistance() {
+    syncScreenAssistance(active: false)
+    sendSkydiveMessage(["type": "stop_screen_assist"])
+  }
+
+  private func syncScreenAssistance(active: Bool) {
+    guard active != isScreenAssistActive else { return }
+    isScreenAssistActive = active
+    stopScreenAssistItem.isEnabled = active
+    if #available(macOS 12.3, *), let stream = skydiveScreenStream as? SkydiveScreenStream {
+      if active {
+        stream.start(consumer: "lucky_screen_assist", fps: 2.0, width: 1280, height: 720) { [weak self] errMsg in
+          DispatchQueue.main.async {
+            self?.orbController.apply(state: "listening", text: errMsg)
+          }
+        }
+      } else {
+        stream.stop(consumer: "lucky_screen_assist")
+      }
+    }
+  }
+
+  private func startSkydiveMode(listenAfter: Bool = true) {
     if isSkydiveActive {
       stopSkydiveMode()
     }
@@ -1661,17 +1685,10 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     isSkydiveActive = true
     isSkydivePaused = false
     isManualOrbActive = true
-    skydiveToggleItem.title = "Stop Skydive Mode (⌥+S)"
-    skydiveToggleItem.state = .on
     skydivePauseItem.isEnabled = true
 
-    if #available(macOS 12.3, *), let stream = skydiveScreenStream as? SkydiveScreenStream {
-      stream.start(consumer: "skydive", fps: 2.0, width: 1280, height: 720) { [weak self] errMsg in
-        DispatchQueue.main.async {
-          self?.orbController.apply(state: "listening", text: errMsg)
-        }
-      }
-    }
+    // ScreenCaptureKit stays OFF until the unified Lucky runtime requests screen assistance.
+    syncScreenAssistance(active: false)
 
     let workerPath = "\(projectRoot)/src/skydive/session-cli.mjs"
     let nodePath = FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/node")
@@ -1710,8 +1727,10 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
       return
     }
 
-    orbController.apply(state: "listening", text: "Skydive active — speak or type anytime.")
-    listenSkydiveLoop()
+    orbController.apply(state: "listening", text: "Lucky ready — speak or type anytime.")
+    if listenAfter {
+      listenSkydiveLoop()
+    }
   }
 
   private func stopSkydiveMode() {
@@ -1750,11 +1769,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     skydiveOverlay.highlight(rect: nil)
     skydiveHud.hide()
     isSkydiveAgentControlling = false
-    if #available(macOS 12.3, *), let stream = skydiveScreenStream as? SkydiveScreenStream {
-      stream.stop(consumer: "skydive")
-    }
-    skydiveToggleItem.title = "Start Skydive Mode (⌥+S)"
-    skydiveToggleItem.state = .off
+    syncScreenAssistance(active: false)
     skydivePauseItem.isEnabled = false
     orbController.apply(state: "idle", text: "")
     resumeWakeWordIfNeeded()
@@ -1791,6 +1806,8 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     if type == "event" {
       let rawState = (obj["state"] as? String) ?? "listening"
       let text = (obj["text"] as? String) ?? ""
+      let screenActive = (obj["screenActive"] as? Bool) ?? false
+      syncScreenAssistance(active: screenActive && rawState != "idle")
       if let rectDict = obj["targetRect"] as? [String: Any],
          let rx = rectDict["x"] as? Double,
          let ry = rectDict["y"] as? Double,
@@ -1936,11 +1953,11 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
       if afterWake.isEmpty {
         self.isVoiceBusy = true
         self.isManualOrbActive = true
-        self.orbController.apply(state: "listening", text: "Go ahead...")
+        self.orbController.apply(state: "listening", text: "Yes, I'm here.")
         DispatchQueue.global(qos: .userInitiated).async {
           let sayTask = Process()
           sayTask.launchPath = "/usr/bin/say"
-          sayTask.arguments = ["-v", "Rishi", "-r", "182", "Yes, go ahead."]
+          sayTask.arguments = ["-v", "Rishi", "-r", "182", "Yes, I'm here."]
           self.activeSayProcess = sayTask
           try? sayTask.run()
           sayTask.waitUntilExit()
@@ -2102,6 +2119,16 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   }
 
   private func executeCommand(_ text: String, allowFollowUp: Bool) {
+    if !isSkydiveActive {
+      startSkydiveMode(listenAfter: false)
+    }
+    isVoiceBusy = false
+    isManualOrbActive = true
+    orbController.apply(state: "thinking", text: text)
+    sendSkydiveMessage(["type": "final", "text": text])
+  }
+
+  private func executeOneShotCliFallback(_ text: String, allowFollowUp: Bool) {
     isVoiceBusy = true
     isManualOrbActive = true
     orbController.apply(state: "thinking", text: text)

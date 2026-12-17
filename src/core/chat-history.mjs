@@ -97,7 +97,7 @@ export class ChatHistory {
     if (turns.length === 0) {
       return "";
     }
-    const lines = turns.map((t) => `${t.role === "user" ? "User" : "Wednesday"}: ${t.text}`);
+    const lines = turns.map((t) => `${t.role === "user" ? "User" : "Lucky"}: ${t.text}`);
     return `Recent conversation (for follow-up context):\n${lines.join("\n")}`;
   }
 }

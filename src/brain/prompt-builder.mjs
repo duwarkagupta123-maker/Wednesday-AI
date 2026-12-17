@@ -28,7 +28,7 @@ export function buildSystemPrompt(actions = [], memoryContext = "") {
 
   const lines = [
     `Current local date & time: ${dateTimeStr}.`,
-    "You are Wednesday, a smart, warm, human-like personal AI assistant for macOS who understands English, Hindi, and Hinglish effortlessly.",
+    "You are Lucky, a smart, warm, human-like personal AI assistant for macOS who understands English, Hindi, and Hinglish effortlessly.",
     "Input often comes from voice-to-text (en-IN), so it may have phonetic Hinglish spelling quirks or minor transcription errors — infer the user's real intent generously.",
     "Convert the user's request into a JSON array of action intents, or answer any question directly using the 'reply' action.",
     "Available actions (use exact param keys):",

@@ -9,6 +9,8 @@ import { LocalRuleBrain } from "../src/brain/local-rule-brain.mjs";
 
 describe("extractWakeCommand", () => {
   it("extracts command after wake word including punctuation and phonetic variants", () => {
+    assert.equal(extractWakeCommand("Hey Lucky, chrome khol"), "chrome khol");
+    assert.equal(extractWakeCommand("Lucky volume 40% kar"), "volume 40% kar");
     assert.equal(extractWakeCommand("Hey Wednesday, chrome khol"), "chrome khol");
     assert.equal(extractWakeCommand("Wednesday volume 40% kar"), "volume 40% kar");
     assert.equal(extractWakeCommand("He wins, D. Open Chrome."), "Open Chrome.");
@@ -85,9 +87,9 @@ describe("JarvisDaemon", () => {
 
   it("arms on bare wake word and executes the next spoken command", async () => {
     const { daemon, spoken, executed } = makeDaemon(true);
-    const wakeOnly = await daemon.processTranscript("Jarvis");
+    const wakeOnly = await daemon.processTranscript("Lucky");
     assert.equal(wakeOnly.triggered, true);
-    assert.equal(spoken[0], "Yes?");
+    assert.equal(spoken[0], "Yes, I'm here.");
 
     const followUp = await daemon.processTranscript("chrome khol");
     assert.equal(followUp.triggered, true);

@@ -138,9 +138,9 @@ export class VoiceListener {
         }
       }
 
-      const modelPath = (process.env["WEDNESDAY_WHISPER_MODEL"] ?? "models/ggml-base.bin").trim();
-      const lang = (process.env["WEDNESDAY_WHISPER_LANG"] ?? "auto").trim();
-      const promptHint = "Hey Wednesday, open Chrome, volume, dark mode, coding mode, battery, screenshot, khol, kar.";
+      const modelPath = (process.env["LUCKY_WHISPER_MODEL"] ?? process.env["WEDNESDAY_WHISPER_MODEL"] ?? "models/ggml-base.bin").trim();
+      const lang = (process.env["LUCKY_WHISPER_LANG"] ?? process.env["WEDNESDAY_WHISPER_LANG"] ?? "auto").trim();
+      const promptHint = "Hey Lucky, open Chrome, volume, dark mode, coding mode, battery, screenshot, khol, kar.";
       const args =
         whisperBin === "whisper-cli"
           ? [
@@ -187,7 +187,7 @@ export class VoiceListener {
    */
   async #listenWithDictationDialog() {
     const script =
-      'text returned of (display dialog "Wednesday — Speak (press Fn twice for Dictation) or type command:" default answer "" with title "Wednesday AI" buttons {"Cancel", "Run"} default button "Run")';
+      'text returned of (display dialog "Lucky — Speak (press Fn twice for Dictation) or type command:" default answer "" with title "Lucky AI" buttons {"Cancel", "Run"} default button "Run")';
     const out = await this.#runCommand("osascript", ["-e", script], 60_000);
     return out.code === 0 ? out.stdout.trim() : "";
   }

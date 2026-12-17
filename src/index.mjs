@@ -53,7 +53,7 @@ export { createBrain } from "./brain/brain-factory.mjs";
 export { MacosSpeaker } from "./voice/speaker.mjs";
 export { createSpeechProvider, createSpeechOutputProvider } from "./voice/speech-provider.mjs";
 export { SkydiveScreenContext, DEFAULT_SKYDIVE_FRAME_PATH } from "./skydive/screen-stream.mjs";
-export { SkydiveSession } from "./skydive/skydive-session.mjs";
+export { SkydiveSession, LuckySession, needsScreenAssistance } from "./skydive/skydive-session.mjs";
 export { extractPreliminarySafeIntent } from "./skydive/voice-stream.mjs";
 export { VoiceListener } from "./voice/listener.mjs";
 export { detectVoiceCapabilities } from "./voice/voice-capabilities.mjs";

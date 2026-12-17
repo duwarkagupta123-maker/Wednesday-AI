@@ -5,6 +5,10 @@
 import { detectVoiceCapabilities } from "./voice-capabilities.mjs";
 
 const DEFAULT_WAKE_WORDS = Object.freeze([
+  "hey lucky",
+  "ok lucky",
+  "okay lucky",
+  "lucky",
   "hey wednesday",
   "ok wednesday",
   "okay wednesday",
@@ -19,7 +23,7 @@ const DEFAULT_WAKE_WORDS = Object.freeze([
   "jarvis"
 ]);
 
-const SELF_ECHO_PATTERN = /^(?:yes|yes,?\s*sir|samajh\s+nahi\s+aaya|you|thank\s+you)\.?$/i;
+const SELF_ECHO_PATTERN = /^(?:yes|yes,?\s*i'?m\s+here|yes,?\s*sir|samajh\s+nahi\s+aaya|you|thank\s+you)\.?$/i;
 const DEFAULT_FOLLOW_UP_MS = 8000;
 
 /**
@@ -115,7 +119,7 @@ export class JarvisDaemon {
     this.#wakeWords = wakeWords;
     this.#notifyOrb = orbNotifier;
     this.#nowMs = nowMs;
-    const envFollowUp = Number(process.env["WEDNESDAY_FOLLOW_UP_MS"]);
+    const envFollowUp = Number(process.env["LUCKY_FOLLOW_UP_MS"] ?? process.env["WEDNESDAY_FOLLOW_UP_MS"]);
     this.#followUpMs =
       followUpMs !== DEFAULT_FOLLOW_UP_MS
         ? followUpMs
@@ -151,10 +155,10 @@ export class JarvisDaemon {
       return {
         ready: false,
         message:
-          "Hands-free Jarvis mode requires 'sox' (rec) and 'whisper-cpp'. Install via:\n  brew install sox whisper-cpp"
+          "Hands-free Lucky mode requires 'sox' (rec) and 'whisper-cpp'. Install via:\n  brew install sox whisper-cpp"
       };
     }
-    return { ready: true, message: "Jarvis voice pipeline ready." };
+    return { ready: true, message: "Lucky voice pipeline ready." };
   }
 
   /**
@@ -184,8 +188,8 @@ export class JarvisDaemon {
     } else if (!command) {
       this.#armedUntil = this.#nowMs() + this.#followUpMs;
       this.#notifyOrb("listening", "Listening...");
-      this.#lastSpokenText = "Yes?";
-      await this.#speaker.speak("Yes?");
+      this.#lastSpokenText = "Yes, I'm here.";
+      await this.#speaker.speak("Yes, I'm here.");
       return { triggered: true, results: [] };
     }
 
@@ -229,7 +233,7 @@ export class JarvisDaemon {
     }
 
     this.#running = true;
-    log(`Jarvis mode active. Say "${this.#wakeWords[1] ?? "Wednesday"}" followed by your command.`);
+    log(`Lucky mode active. Say "${this.#wakeWords[3] ?? "Lucky"}" followed by your command.`);
 
     while (this.#running) {
       const heard = await this.#listener.listenOnce();

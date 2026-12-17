@@ -179,7 +179,7 @@ const INTENT_RULES = [
     pattern: /^(?:hi|hello|hey|namaste|yo|good\s+(?:morning|afternoon|evening))$/i,
     build: (_m, rawText) => ({
       action: "reply",
-      params: { text: "Hey! Main Wednesday hoon, batao kya karna hai?" },
+      params: { text: "Hey! Main Lucky hoon, batao kya karna hai?" },
       rawText
     })
   },
@@ -187,7 +187,7 @@ const INTENT_RULES = [
     pattern: /(?:who\s+are\s+you|what\s+is\s+your\s+name|tum\s+kaun\s+ho|tera\s+naam\s+kya)/i,
     build: (_m, rawText) => ({
       action: "reply",
-      params: { text: "Main Wednesday hoon, aapka Mac AI assistant." },
+      params: { text: "Main Lucky hoon, aapka Mac AI assistant." },
       rawText
     })
   },

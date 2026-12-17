@@ -126,6 +126,8 @@ async function main() {
       session.onManualTakeover();
     } else if (type === "interrupt") {
       session.interrupt();
+    } else if (type === "stop_screen_assist") {
+      session.stopScreenAssist();
     } else if (type === "stop") {
       stopped = true;
       session.stop();

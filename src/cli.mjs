@@ -32,7 +32,7 @@ import { createFileOrbNotifier } from "./voice/orb-state.mjs";
  * @param {WednesdayAssistant} assistant
  */
 function printHelp(assistant) {
-  console.log("\nWednesday CLI (Hinglish/English + Voice + macOS Popup)");
+  console.log("\nLucky CLI (Hinglish/English + Voice + macOS Popup)");
   console.log("Examples:");
   console.log("  chrome khol");
   console.log("  volume 40% kar aur dark mode on kar");
@@ -133,7 +133,7 @@ function parseCliArgs(argv) {
     }
   }
   return {
-    speak: flags.has("--speak") || process.env["WEDNESDAY_SPEAK"] === "true",
+    speak: flags.has("--speak") || process.env["LUCKY_SPEAK"] === "true" || process.env["WEDNESDAY_SPEAK"] === "true",
     voice: flags.has("--voice") || flags.has("--mic"),
     popup: flags.has("--popup"),
     jarvis: flags.has("--jarvis"),
@@ -193,7 +193,7 @@ async function main() {
     if (args.popup) {
       await showMacosNotification(
         runCommand,
-        "Wednesday",
+        "Lucky",
         results.map((r) => r.message).join(" | ")
       );
     }
@@ -208,11 +208,11 @@ async function main() {
     process.exit(results.every((r) => r.ok) ? 0 : 1);
   }
 
-  console.log(`Wednesday ready [brain: ${brainName}]. Type a command (or 'help' / 'mic' / 'exit').`);
+  console.log(`Lucky ready [brain: ${brainName}]. Type a command (or 'help' / 'mic' / 'exit').`);
   while (true) {
     let line;
     try {
-      line = await rl.question("wednesday> ");
+      line = await rl.question("lucky> ");
     } catch {
       break;
     }
