@@ -55,17 +55,33 @@ async function main() {
   });
   const screenContext = new SkydiveScreenContext({ runCommand });
 
+  let stopped = false;
+
   const session = new SkydiveSession({
     brain,
     registry,
     safetyGuard,
     runCommand,
     screenContext,
-    onEvent: (event) => emitJson({ type: "event", ...event })
+    onEvent: (event) => {
+      if (!stopped) {
+        emitJson({ type: "event", ...event });
+      }
+    },
+    onStopSpeech: () => {
+      emitJson({ type: "stop_speech" });
+    }
   });
 
+  const shutdown = () => {
+    if (stopped) return;
+    stopped = true;
+    session.stop();
+  };
+  process.once("SIGTERM", shutdown);
+  process.once("SIGINT", shutdown);
+
   session.start();
-  let stopped = false;
 
   const rl = createInterface({ input: stdin, crlfDelay: Infinity });
   for await (const line of rl) {

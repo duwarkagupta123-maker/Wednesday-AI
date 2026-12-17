@@ -1092,8 +1092,13 @@ final class SkydiveScreenStream: NSObject, SCStreamOutput {
 
         let scStream = SCStream(filter: filter, configuration: config, delegate: nil)
         try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        guard self.isActive else { return }
         try await scStream.startCapture()
-        self.stream = scStream
+        if self.isActive {
+          self.stream = scStream
+        } else {
+          try? await scStream.stopCapture()
+        }
       } catch {
         onError?("ScreenCaptureKit unavailable: \(error.localizedDescription)")
       }
@@ -1510,6 +1515,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
       }
       // Ignore synthetic events tagged by Wednesday
       if let cg = event.cgEvent, cg.getIntegerValueField(.eventSourceUserData) == 0x5745444E {
+        self.lastMouseTakeoverPoint = nil
         return
       }
       if event.type == .mouseMoved {
@@ -1724,6 +1730,10 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
       }
     } else if type == "speak", let text = obj["text"] as? String, !text.isEmpty {
       speakSkydiveReply(text)
+    } else if type == "stop_speech" {
+      activeSayProcess?.terminate()
+      activeSayProcess = nil
+      bargeInDetector.stop()
     }
   }
 

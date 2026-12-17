@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ActionRegistry } from "../src/core/action-registry.mjs";
@@ -9,6 +9,7 @@ import { SkydiveTaskController } from "../src/skydive/task-controller.mjs";
 import { SkydiveScreenContext } from "../src/skydive/screen-stream.mjs";
 import { SkydiveSession } from "../src/skydive/skydive-session.mjs";
 import { evaluateRealtimeProvider } from "../src/skydive/realtime-provider.mjs";
+import { createScreenActions } from "../src/actions/screen-actions.mjs";
 import { extractPreliminarySafeIntent } from "../src/skydive/voice-stream.mjs";
 
 function makePhase7Session({ brainFn, runCommand, verifyStatus = "verified", allowRisky = true } = {}) {
@@ -322,5 +323,149 @@ describe("Phase 7 — Skydive Stability, Cancellation, Verification & Multi-Disp
     const afterStop = await session.handleUserInput("Open Chrome");
     assert.equal(afterStop.ok, false);
     assert.equal(events.length, eventCountAtStop);
+  });
+
+  it("supports negative secondary-display clicking, rejects out-of-bounds clicks, and tags synthetic CGEvents", async () => {
+    const swiftScripts = [];
+    const actions = createScreenActions();
+    const byName = new Map(actions.map((a) => [a.name, a]));
+
+    const mockRun = async (cmd, args) => {
+      if (cmd === "swift" && args?.[0] === "-e") {
+        const src = String(args[1] ?? "");
+        if (src.includes("CGDisplayBounds")) {
+          return { code: 0, stdout: "0:0,0,1470x956@2.0\n1:-1920,0,1920x1080@1.0\n", stderr: "" };
+        }
+        swiftScripts.push(src);
+        return { code: 0, stdout: "", stderr: "" };
+      }
+      return { code: 0, stdout: "", stderr: "" };
+    };
+    const ctx = {
+      runCommand: mockRun,
+      executeIntent: async (intent) => {
+        const h = byName.get(intent.action);
+        return h ? h.execute(intent.params, ctx) : { ok: false, message: "missing" };
+      }
+    };
+
+    const negClick = await byName.get("click_at").execute({ x: -400, y: 150 }, ctx);
+    assert.equal(negClick.ok, true);
+    assert.equal(negClick.data?.displayIndex, 1);
+
+    const oobClick = await byName.get("click_at").execute({ x: 5000, y: 5000 }, ctx);
+    assert.equal(oobClick.ok, false);
+    assert.match(oobClick.message, /outside all connected displays/i);
+
+    await byName.get("move_pointer").execute({ x: -300, y: 200 }, ctx);
+    await byName.get("double_click").execute({ x: 100, y: 100 }, ctx);
+    await byName.get("drag_and_drop").execute({ startX: -200, startY: 100, endX: 200, endY: 200 }, ctx);
+    await byName.get("scroll_screen").execute({ direction: "down", amount: 3 }, ctx);
+
+    assert.equal(swiftScripts.length, 5);
+    for (const script of swiftScripts) {
+      assert.match(script, /0x5745444E/);
+      assert.match(script, /\.eventSourceUserData/);
+    }
+  });
+
+  it("does not count an aborted in-flight preliminary action as completed when final transcript arrives", async () => {
+    let completedApps = 0;
+    let abortedApps = 0;
+
+    const { session } = makePhase7Session({
+      runCommand: async (_cmd, _args, _timeoutMs, signal) =>
+        new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            completedApps += 1;
+            resolve({ code: 0, stdout: "", stderr: "" });
+          }, 50);
+          signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              abortedApps += 1;
+              resolve({ code: 130, stdout: "", stderr: "Aborted" });
+            },
+            { once: true }
+          );
+        })
+    });
+
+    session.start();
+    const prelimPromise = session.handlePartialSpeech("Open Chrome and");
+    await new Promise((r) => setTimeout(r, 10));
+
+    // Final transcript arrives while preliminary is still in-flight -> must abort prelim and still run open_app once
+    const finalRes = await session.handleUserInput("Open Chrome");
+    const prelimRes = await prelimPromise;
+
+    assert.equal(abortedApps, 1);
+    assert.equal(prelimRes?.ok, false);
+    assert.equal(finalRes.ok, true);
+    assert.equal(completedApps, 1);
+  });
+
+  it("performs complete shutdown (TTS stop, temp frame cleanup) and restarts cleanly", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "wednesday-p72-"));
+    const livePath = join(dir, "frame.png");
+    writeFileSync(livePath, "PNG");
+    let stopSpeechCalls = 0;
+
+    try {
+      let launched = false;
+      const screenContext = new SkydiveScreenContext({
+        liveFramePath: livePath,
+        runCommand: async () => ({
+          code: 0,
+          stdout: launched ? "Google Chrome|New Tab" : "Finder|Desktop",
+          stderr: ""
+        })
+      });
+      const registry = new ActionRegistry();
+      registry.register({
+        name: "open_app",
+        description: "Open app",
+        riskLevel: "safe",
+        async execute() {
+          launched = true;
+          return { ok: true, message: "Opened Chrome." };
+        }
+      });
+
+      const session = new SkydiveSession({
+        brain: {
+          name: "mock",
+          async parse() {
+            return [{ action: "open_app", params: { app: "Chrome" } }];
+          }
+        },
+        registry,
+        safetyGuard: new SafetyGuard(async () => true),
+        runCommand: async () => ({ code: 0, stdout: "", stderr: "" }),
+        screenContext,
+        onStopSpeech: () => {
+          stopSpeechCalls += 1;
+        }
+      });
+
+      session.start();
+      assert.equal(existsSync(livePath), true);
+      session.stop();
+
+      assert.equal(stopSpeechCalls, 1);
+      assert.equal(existsSync(livePath), false);
+      assert.equal(session.getState(), "idle");
+
+      // Clean restart after Stop (ScreenCaptureKit resumes writing live frames)
+      session.start();
+      writeFileSync(livePath, "PNG-restarted");
+      assert.equal(session.getState(), "listening");
+      const restartedRes = await session.handleUserInput("Open Chrome");
+      assert.equal(restartedRes.ok, true);
+      assert.equal(restartedRes.stale, false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

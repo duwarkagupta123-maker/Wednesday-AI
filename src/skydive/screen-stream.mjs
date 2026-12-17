@@ -405,4 +405,20 @@ export class SkydiveScreenContext {
       return null;
     }
   }
+
+  /**
+   * Remove temporary live capture frame and reset cached screen state on shutdown.
+   */
+  cleanup() {
+    this.#lastAnalyzedMtimeMs = 0;
+    this.#lastWindowKey = "";
+    this.#lastSummary = "";
+    if (existsSync(this.#liveFramePath)) {
+      try {
+        rmSync(this.#liveFramePath, { force: true });
+      } catch {
+        // Ignore cleanup errors on shutdown.
+      }
+    }
+  }
 }

@@ -41,6 +41,8 @@ export class SkydiveSession {
   #taskController = new SkydiveTaskController();
   /** @type {(event: Record<string, unknown>) => void} */
   #onEvent;
+  /** @type {() => void} */
+  #onStopSpeech;
   /** @type {SkydiveState} */
   #state = "idle";
   /** @type {boolean} */
@@ -48,7 +50,9 @@ export class SkydiveSession {
   /** @type {boolean} */
   #stopped = true;
   /** @type {Set<string>} */
-  #executedPreliminary = new Set();
+  #completedPreliminary = new Set();
+  /** @type {string | null} */
+  #inFlightPreliminaryKey = null;
 
   /**
    * @param {{
@@ -57,16 +61,18 @@ export class SkydiveSession {
    *   safetyGuard: import("../core/safety-guard.mjs").SafetyGuard,
    *   runCommand: import("../core/types.mjs").CommandRunner,
    *   screenContext: import("./screen-stream.mjs").SkydiveScreenContext,
-   *   onEvent?: (event: Record<string, unknown>) => void
+   *   onEvent?: (event: Record<string, unknown>) => void,
+   *   onStopSpeech?: () => void
    * }} deps
    */
-  constructor({ brain, registry, safetyGuard, runCommand, screenContext, onEvent = () => {} }) {
+  constructor({ brain, registry, safetyGuard, runCommand, screenContext, onEvent = () => {}, onStopSpeech = () => {} }) {
     this.#brain = brain;
     this.#registry = registry;
     this.#safetyGuard = safetyGuard;
     this.#runCommand = runCommand;
     this.#screenContext = screenContext;
     this.#onEvent = onEvent;
+    this.#onStopSpeech = onStopSpeech;
   }
 
   /**
@@ -89,18 +95,23 @@ export class SkydiveSession {
   start() {
     this.#stopped = false;
     this.#paused = false;
-    this.#executedPreliminary.clear();
+    this.#completedPreliminary.clear();
+    this.#inFlightPreliminaryKey = null;
     this.#emit({ state: "listening", text: "Skydive active — speak or type anytime.", agentControlling: false });
   }
 
   /**
-   * Stop Skydive session immediately, aborting all tasks/preliminary actions and returning to idle.
+   * Stop Skydive session immediately, aborting all tasks/preliminary actions, stopping TTS,
+   * cleaning temporary screen resources, and returning to idle.
    */
   stop() {
     this.#stopped = true;
     this.#taskController.cancelAll("Session stopped.");
+    this.#onStopSpeech();
+    this.#screenContext.cleanup?.();
     this.#paused = false;
-    this.#executedPreliminary.clear();
+    this.#completedPreliminary.clear();
+    this.#inFlightPreliminaryKey = null;
     this.#emit({ state: "idle", text: "", agentControlling: false });
   }
 
@@ -110,6 +121,7 @@ export class SkydiveSession {
    */
   pause(reason = "Paused — you have manual control.") {
     this.#taskController.cancelAll(reason);
+    this.#inFlightPreliminaryKey = null;
     this.#paused = true;
     this.#emit({ state: "paused", text: reason, agentControlling: false });
   }
@@ -144,6 +156,8 @@ export class SkydiveSession {
       return;
     }
     this.#taskController.cancelAll(reason);
+    this.#onStopSpeech();
+    this.#inFlightPreliminaryKey = null;
     this.#paused = false;
     this.#emit({ state: "interrupted", text: reason, agentControlling: false });
     this.#emit({ state: "listening", text: "Listening...", agentControlling: false });
@@ -151,6 +165,7 @@ export class SkydiveSession {
 
   /**
    * Handle streaming partial speech and execute safe preliminary steps with their own AbortController.
+   * Only records completion AFTER the action succeeds un-cancelled so cancelled actions never count as done.
    * @param {string} partialText
    * @returns {Promise<import("../core/types.mjs").ActionResult | null>}
    */
@@ -163,7 +178,7 @@ export class SkydiveSession {
       return null;
     }
     const key = `${intent.action}:${JSON.stringify(intent.params)}`;
-    if (this.#executedPreliminary.has(key)) {
+    if (this.#completedPreliminary.has(key) || this.#inFlightPreliminaryKey === key) {
       return null;
     }
     const handler = this.#registry.get(intent.action);
@@ -173,7 +188,7 @@ export class SkydiveSession {
 
     const { prelimId, signal } = this.#taskController.beginPreliminary();
     const prelimRunner = SkydiveTaskController.wrapCommandRunner(this.#runCommand, signal);
-    this.#executedPreliminary.add(key);
+    this.#inFlightPreliminaryKey = key;
 
     this.#emit({
       state: "acting",
@@ -185,12 +200,11 @@ export class SkydiveSession {
     try {
       const result = await this.#executeSingle(intent, prelimRunner);
       if (!this.#taskController.isPreliminaryCurrent(prelimId, signal) || this.#paused || this.#stopped) {
-        this.#executedPreliminary.delete(key);
         return { ok: false, message: "Preliminary action cancelled." };
       }
       this.#taskController.finishPreliminary(prelimId);
-      if (!result.ok) {
-        this.#executedPreliminary.delete(key);
+      if (result.ok) {
+        this.#completedPreliminary.add(key);
       }
       if (!this.#paused && !this.#stopped) {
         this.#emit({ state: "listening", text: partialText, agentControlling: false });
@@ -198,8 +212,11 @@ export class SkydiveSession {
       return result;
     } catch {
       this.#taskController.finishPreliminary(prelimId);
-      this.#executedPreliminary.delete(key);
       return null;
+    } finally {
+      if (this.#inFlightPreliminaryKey === key) {
+        this.#inFlightPreliminaryKey = null;
+      }
     }
   }
 
@@ -283,8 +300,8 @@ export class SkydiveSession {
         const remainingSteps = intents.slice(idx + 1).map((i) => i.action);
         const key = `${intent.action}:${JSON.stringify(intent.params ?? {})}`;
 
-        if (this.#executedPreliminary.has(key)) {
-          this.#executedPreliminary.delete(key);
+        if (this.#completedPreliminary.has(key)) {
+          this.#completedPreliminary.delete(key);
           completedSteps.push(intent.action);
           results.push({ ok: true, message: `Already started ${intent.action}.` });
           continue;
@@ -383,7 +400,7 @@ export class SkydiveSession {
       const totalMs = Math.round(performance.now() - totalStart);
       const metrics = { screenMs: obs.screenMs, planMs, actionMs, verifyMs, totalMs };
 
-      if (!this.#taskController.isCurrent(taskId, signal) || this.#paused) {
+      if (!this.#taskController.isCurrent(taskId, signal) || this.#paused || this.#stopped) {
         return { ok: false, stale: true, taskId, message: "Cancelled.", results, metrics };
       }
 
@@ -441,7 +458,7 @@ export class SkydiveSession {
     }
     const x = Number(params["x"]);
     const y = Number(params["y"]);
-    if (Number.isFinite(x) && Number.isFinite(y) && x >= 0 && y >= 0) {
+    if (Number.isFinite(x) && Number.isFinite(y) && Math.abs(x) <= 16_384 && Math.abs(y) <= 16_384) {
       return { x: Math.round(x) - 24, y: Math.round(y) - 24, width: 48, height: 48 };
     }
     return null;

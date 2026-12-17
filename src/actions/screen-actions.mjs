@@ -7,6 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { existsSync, rmSync } from "node:fs";
 import { HybridVisionProvider } from "../vision/vision-provider.mjs";
+import { SkydiveScreenContext } from "../skydive/screen-stream.mjs";
+
+/** Synthetic CGEvent user-data tag ("WEDN") so Wednesday ignores its own input during manual takeover. */
+export const WEDNESDAY_SYNTHETIC_EVENT_TAG = 0x5745444e;
 
 /** @type {Readonly<Record<string, number>>} */
 const KEY_CODES = Object.freeze({
@@ -92,7 +96,7 @@ function buildKeyScript(combo) {
 }
 
 /**
- * Validate non-negative finite screen coordinates against reasonable display bounds.
+ * Validate finite screen coordinates against global CoreGraphics bounds (supports negative secondary-display origins).
  * @param {unknown} rawX
  * @param {unknown} rawY
  * @returns {{ x: number, y: number } | null}
@@ -100,10 +104,91 @@ function buildKeyScript(combo) {
 function validateCoords(rawX, rawY) {
   const x = Number(rawX);
   const y = Number(rawY);
-  if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x > 16_384 || y > 16_384) {
+  if (!Number.isFinite(x) || !Number.isFinite(y) || Math.abs(x) > 16_384 || Math.abs(y) > 16_384) {
     return null;
   }
   return { x: Math.round(x), y: Math.round(y) };
+}
+
+/**
+ * Resolve and validate target coordinates against connected macOS displays when display geometry is available.
+ * Supports negative secondary-monitor origins and optional displayIndex/Retina local coordinates.
+ * @param {Record<string, unknown>} params
+ * @param {import("../core/types.mjs").CommandRunner} runCommand
+ * @param {{ xKey?: string, yKey?: string }} [keys]
+ * @returns {Promise<{ ok: true, x: number, y: number, displayIndex?: number, scale?: number } | { ok: false, message: string }>}
+ */
+async function resolveDisplayPoint(params, runCommand, keys = {}) {
+  const xKey = keys.xKey ?? "x";
+  const yKey = keys.yKey ?? "y";
+  const pt = validateCoords(params[xKey], params[yKey]);
+  if (!pt) {
+    return { ok: false, message: `Coordinates ${xKey} and ${yKey} must be valid finite screen coordinates.` };
+  }
+
+  const requestedDisplay = params["displayIndex"];
+  const needsDisplayLookup =
+    pt.x < 0 ||
+    pt.y < 0 ||
+    pt.x > 1920 ||
+    pt.y > 1080 ||
+    typeof requestedDisplay === "number" ||
+    params["retina"] === true ||
+    params["validateDisplays"] === true;
+
+  if (!needsDisplayLookup) {
+    return { ok: true, x: pt.x, y: pt.y };
+  }
+
+  const screenCtx = new SkydiveScreenContext({ runCommand });
+  const displays = await screenCtx.getDisplays();
+  if (displays.length === 0) {
+    if (pt.x < 0 || pt.y < 0 || typeof requestedDisplay === "number") {
+      return {
+        ok: false,
+        message: `Cannot map target (${pt.x}, ${pt.y}) confidently without display bounds.`
+      };
+    }
+    return { ok: true, x: pt.x, y: pt.y };
+  }
+
+  if (typeof requestedDisplay === "number" && Number.isInteger(requestedDisplay)) {
+    const targetDisplay = displays.find((d) => d.index === requestedDisplay);
+    if (!targetDisplay) {
+      return { ok: false, message: `Display ${requestedDisplay} is not connected.` };
+    }
+    const scale = params["retina"] === true ? targetDisplay.scale : 1;
+    const globalX = Math.round((targetDisplay.x ?? 0) + pt.x / scale);
+    const globalY = Math.round((targetDisplay.y ?? 0) + pt.y / scale);
+    const mapped = screenCtx.mapToDisplay(globalX, globalY, displays);
+    if (!mapped.valid || mapped.displayIndex !== requestedDisplay) {
+      return { ok: false, message: `Target (${pt.x}, ${pt.y}) is outside display ${requestedDisplay} bounds.` };
+    }
+    return { ok: true, x: globalX, y: globalY, displayIndex: mapped.displayIndex, scale: mapped.scale };
+  }
+
+  const mapped = screenCtx.mapToDisplay(pt.x, pt.y, displays);
+  if (!mapped.valid) {
+    return { ok: false, message: `Target (${pt.x}, ${pt.y}) is outside all connected displays.` };
+  }
+  return { ok: true, x: pt.x, y: pt.y, displayIndex: mapped.displayIndex, scale: mapped.scale };
+}
+
+/**
+ * Build a Swift snippet that tags synthetic CGEvents with WEDNESDAY_SYNTHETIC_EVENT_TAG before posting.
+ * @param {string[]} lines
+ * @returns {string}
+ */
+function buildTaggedCGEventScript(lines) {
+  return [
+    "import CoreGraphics",
+    "let wednesdayTag: Int64 = 0x5745444E",
+    "func postTagged(_ ev: CGEvent?) {",
+    "  ev?.setIntegerValueField(.eventSourceUserData, value: wednesdayTag)",
+    "  ev?.post(tap: .cghidEventTap)",
+    "}",
+    ...lines
+  ].join("\n");
 }
 
 /**
@@ -185,25 +270,27 @@ export function createScreenActions(options = {}) {
       description: "Click the mouse at screen coordinates (x, y).",
       riskLevel: "moderate",
       async execute(params, ctx) {
-        const x = Number(params["x"]);
-        const y = Number(params["y"]);
-        if (!Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0) {
-          return { ok: false, message: "Coordinates x and y must be non-negative numbers." };
+        const resolved = await resolveDisplayPoint(params, ctx.runCommand);
+        if (!resolved.ok) {
+          return resolved;
         }
         const button = params["button"] === "right" ? "right" : "left";
         const downType = button === "right" ? ".rightMouseDown" : ".leftMouseDown";
         const upType = button === "right" ? ".rightMouseUp" : ".leftMouseUp";
         const mouseBtn = button === "right" ? ".right" : ".left";
 
-        const swiftCode = [
-          "import CoreGraphics",
-          `let pt = CGPoint(x: ${Math.round(x)}, y: ${Math.round(y)})`,
-          `CGEvent(mouseEventSource: nil, mouseType: ${downType}, mouseCursorPosition: pt, mouseButton: ${mouseBtn})?.post(tap: .cghidEventTap)`,
-          `CGEvent(mouseEventSource: nil, mouseType: ${upType}, mouseCursorPosition: pt, mouseButton: ${mouseBtn})?.post(tap: .cghidEventTap)`
-        ].join("\n");
+        const swiftCode = buildTaggedCGEventScript([
+          `let pt = CGPoint(x: ${resolved.x}, y: ${resolved.y})`,
+          `postTagged(CGEvent(mouseEventSource: nil, mouseType: ${downType}, mouseCursorPosition: pt, mouseButton: ${mouseBtn}))`,
+          `postTagged(CGEvent(mouseEventSource: nil, mouseType: ${upType}, mouseCursorPosition: pt, mouseButton: ${mouseBtn}))`
+        ]);
 
         const out = await ctx.runCommand("swift", ["-e", swiftCode]);
-        return fromCommand(out, `Clicked ${button} at (${Math.round(x)}, ${Math.round(y)}).`);
+        return fromCommand(out, `Clicked ${button} at (${resolved.x}, ${resolved.y}).`, {
+          x: resolved.x,
+          y: resolved.y,
+          displayIndex: resolved.displayIndex
+        });
       }
     },
     {
@@ -227,10 +314,9 @@ export function createScreenActions(options = {}) {
           return { ok: false, message: "Direction must be up, down, left, or right." };
         }
 
-        const swiftCode = [
-          "import CoreGraphics",
-          `CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: ${pair[0]}, wheel2: ${pair[1]}, wheel3: 0)?.post(tap: .cghidEventTap)`
-        ].join("\n");
+        const swiftCode = buildTaggedCGEventScript([
+          `postTagged(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: ${pair[0]}, wheel2: ${pair[1]}, wheel3: 0))`
+        ]);
 
         const out = await ctx.runCommand("swift", ["-e", swiftCode]);
         return fromCommand(out, `Scrolled ${dir}.`);
@@ -299,17 +385,20 @@ export function createScreenActions(options = {}) {
       description: "Move the macOS mouse pointer smoothly to (x, y).",
       riskLevel: "safe",
       async execute(params, ctx) {
-        const pt = validateCoords(params["x"], params["y"]);
-        if (!pt) {
-          return { ok: false, message: "Coordinates x and y must be valid non-negative screen coordinates." };
+        const resolved = await resolveDisplayPoint(params, ctx.runCommand);
+        if (!resolved.ok) {
+          return resolved;
         }
-        const swiftCode = [
-          "import CoreGraphics",
-          `let pt = CGPoint(x: ${pt.x}, y: ${pt.y})`,
-          "CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left)?.post(tap: .cghidEventTap)"
-        ].join("\n");
+        const swiftCode = buildTaggedCGEventScript([
+          `let pt = CGPoint(x: ${resolved.x}, y: ${resolved.y})`,
+          "postTagged(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left))"
+        ]);
         const out = await ctx.runCommand("swift", ["-e", swiftCode]);
-        return fromCommand(out, `Moved pointer to (${pt.x}, ${pt.y}).`, pt);
+        return fromCommand(out, `Moved pointer to (${resolved.x}, ${resolved.y}).`, {
+          x: resolved.x,
+          y: resolved.y,
+          displayIndex: resolved.displayIndex
+        });
       }
     },
     {
@@ -333,24 +422,27 @@ export function createScreenActions(options = {}) {
       description: "Double click at screen coordinates (x, y).",
       riskLevel: "moderate",
       async execute(params, ctx) {
-        const pt = validateCoords(params["x"], params["y"]);
-        if (!pt) {
-          return { ok: false, message: "Coordinates x and y must be valid non-negative screen coordinates." };
+        const resolved = await resolveDisplayPoint(params, ctx.runCommand);
+        if (!resolved.ok) {
+          return resolved;
         }
-        const swiftCode = [
-          "import CoreGraphics",
-          `let pt = CGPoint(x: ${pt.x}, y: ${pt.y})`,
+        const swiftCode = buildTaggedCGEventScript([
+          `let pt = CGPoint(x: ${resolved.x}, y: ${resolved.y})`,
           "for clickCount in 1...2 {",
           "  let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left)",
           "  down?.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))",
-          "  down?.post(tap: .cghidEventTap)",
+          "  postTagged(down)",
           "  let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)",
           "  up?.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))",
-          "  up?.post(tap: .cghidEventTap)",
+          "  postTagged(up)",
           "}"
-        ].join("\n");
+        ]);
         const out = await ctx.runCommand("swift", ["-e", swiftCode]);
-        return fromCommand(out, `Double-clicked at (${pt.x}, ${pt.y}).`, pt);
+        return fromCommand(out, `Double-clicked at (${resolved.x}, ${resolved.y}).`, {
+          x: resolved.x,
+          y: resolved.y,
+          displayIndex: resolved.displayIndex
+        });
       }
     },
     {
@@ -358,19 +450,21 @@ export function createScreenActions(options = {}) {
       description: "Drag from (startX, startY) and drop at (endX, endY).",
       riskLevel: "moderate",
       async execute(params, ctx) {
-        const start = validateCoords(params["startX"], params["startY"]);
-        const end = validateCoords(params["endX"], params["endY"]);
-        if (!start || !end) {
-          return { ok: false, message: "startX, startY, endX, and endY must be valid screen coordinates." };
+        const start = await resolveDisplayPoint(params, ctx.runCommand, { xKey: "startX", yKey: "startY" });
+        if (!start.ok) {
+          return start;
         }
-        const swiftCode = [
-          "import CoreGraphics",
+        const end = await resolveDisplayPoint(params, ctx.runCommand, { xKey: "endX", yKey: "endY" });
+        if (!end.ok) {
+          return end;
+        }
+        const swiftCode = buildTaggedCGEventScript([
           `let p1 = CGPoint(x: ${start.x}, y: ${start.y})`,
           `let p2 = CGPoint(x: ${end.x}, y: ${end.y})`,
-          "CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left)?.post(tap: .cghidEventTap)",
-          "CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: p2, mouseButton: .left)?.post(tap: .cghidEventTap)",
-          "CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left)?.post(tap: .cghidEventTap)"
-        ].join("\n");
+          "postTagged(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left))",
+          "postTagged(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: p2, mouseButton: .left))",
+          "postTagged(CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left))"
+        ]);
         const out = await ctx.runCommand("swift", ["-e", swiftCode]);
         return fromCommand(out, `Dragged from (${start.x}, ${start.y}) to (${end.x}, ${end.y}).`);
       }
@@ -380,11 +474,11 @@ export function createScreenActions(options = {}) {
       description: "Move pointer to (x, y) and scroll in a direction.",
       riskLevel: "safe",
       async execute(params, ctx) {
-        const pt = validateCoords(params["x"], params["y"]);
-        if (!pt) {
-          return { ok: false, message: "Coordinates x and y must be valid screen coordinates." };
+        const resolved = await resolveDisplayPoint(params, ctx.runCommand);
+        if (!resolved.ok) {
+          return resolved;
         }
-        await ctx.executeIntent({ action: "move_pointer", params: pt });
+        await ctx.executeIntent({ action: "move_pointer", params: { x: resolved.x, y: resolved.y } });
         return ctx.executeIntent({
           action: "scroll_screen",
           params: { direction: params["direction"] ?? "down", amount: params["amount"] ?? 5 }
