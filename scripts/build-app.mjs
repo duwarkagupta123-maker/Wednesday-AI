@@ -70,6 +70,12 @@ export function buildWednesdayApp(outputRoot = projectRoot) {
       "Speech",
       "-framework",
       "AVFoundation",
+      "-framework",
+      "ScreenCaptureKit",
+      "-framework",
+      "CoreMedia",
+      "-framework",
+      "CoreVideo",
       swiftSrc,
       "-o",
       binaryOut

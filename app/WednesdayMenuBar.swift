@@ -1,8 +1,11 @@
 import AVFoundation
 import Carbon
 import Cocoa
+import CoreMedia
+import CoreVideo
 import Foundation
 import QuartzCore
+import ScreenCaptureKit
 import Speech
 import WebKit
 
@@ -1050,11 +1053,115 @@ private func hotKeyHandler(
   DispatchQueue.main.async {
     if id == 2 {
       globalAppDelegate?.triggerVoiceCommand()
+    } else if id == 3 {
+      globalAppDelegate?.toggleSkydiveMode()
     } else {
       globalAppDelegate?.toggleCommandBar()
     }
   }
   return noErr
+}
+
+@available(macOS 12.3, *)
+final class SkydiveScreenStream: NSObject, SCStreamOutput {
+  private var stream: SCStream?
+  private let queue = DispatchQueue(label: "com.wednesday.skydive.screen", qos: .utility)
+  private let framePath = "/tmp/wednesday-skydive-frame.png"
+  private var lastWriteAt: TimeInterval = 0
+  private var isActive = false
+
+  func start(fps: Double = 2.0, width: Int = 1280, height: Int = 720, onError: ((String) -> Void)? = nil) {
+    stop()
+    isActive = true
+    Task {
+      do {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first else {
+          onError?("No display available for ScreenCaptureKit.")
+          return
+        }
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let config = SCStreamConfiguration()
+        config.width = width
+        config.height = height
+        config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(max(1, Int32(fps))))
+        config.queueDepth = 3
+        config.showsCursor = true
+
+        let scStream = SCStream(filter: filter, configuration: config, delegate: nil)
+        try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+        try await scStream.startCapture()
+        self.stream = scStream
+      } catch {
+        onError?("ScreenCaptureKit unavailable: \(error.localizedDescription)")
+      }
+    }
+  }
+
+  func stop() {
+    isActive = false
+    if let s = stream {
+      s.stopCapture { _ in }
+      stream = nil
+    }
+    try? FileManager.default.removeItem(atPath: framePath)
+  }
+
+  func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+    guard isActive, type == .screen else { return }
+    let now = Date().timeIntervalSince1970
+    if now - lastWriteAt < 0.45 { return }
+    lastWriteAt = now
+
+    guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+    let ciImage = CIImage(cvImageBuffer: imageBuffer)
+    let context = CIContext()
+    guard let cgImage = context.createCGImage(ciImage, from: ciImage.extent) else { return }
+    let rep = NSBitmapImageRep(cgImage: cgImage)
+    guard let pngData = rep.representation(using: .png, properties: [:]) else { return }
+    try? pngData.write(to: URL(fileURLWithPath: framePath), options: .atomic)
+  }
+}
+
+final class SkydiveOverlayController {
+  private let panel: NSPanel
+  private let boxView: NSView
+
+  init() {
+    panel = NSPanel(
+      contentRect: NSRect(x: 0, y: 0, width: 64, height: 64),
+      styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered,
+      defer: false
+    )
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = false
+    panel.level = .statusBar
+    panel.ignoresMouseEvents = true
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+    boxView = NSView(frame: NSRect(x: 0, y: 0, width: 64, height: 64))
+    boxView.wantsLayer = true
+    boxView.layer?.cornerRadius = 10
+    boxView.layer?.borderWidth = 2.5
+    boxView.layer?.borderColor = NSColor.systemCyan.withAlphaComponent(0.92).cgColor
+    boxView.layer?.backgroundColor = NSColor.systemCyan.withAlphaComponent(0.12).cgColor
+    panel.contentView = boxView
+    panel.orderOut(nil)
+  }
+
+  func highlight(rect: NSRect?) {
+    guard let rect = rect, let screenHeight = NSScreen.main?.frame.height else {
+      panel.orderOut(nil)
+      return
+    }
+    let flippedY = screenHeight - rect.origin.y - rect.size.height
+    let frame = NSRect(x: rect.origin.x, y: flippedY, width: rect.size.width, height: rect.size.height)
+    panel.setFrame(frame, display: true)
+    boxView.frame = NSRect(origin: .zero, size: frame.size)
+    panel.orderFrontRegardless()
+  }
 }
 
 final class WarmTtsClient {
@@ -1171,10 +1278,20 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   private let bargeInDetector = WakeWordDetector(wakeWords: ["hey jarvis", "jarvis", "hey wednesday", "wednesday", "stop", "wait", "ruko", "bas", "cancel"])
   private let warmTts = WarmTtsClient()
   private var wakeToggleItem: NSMenuItem!
+  private var skydiveToggleItem: NSMenuItem!
+  private var skydivePauseItem: NSMenuItem!
   private var wakeEnabled = true
+  private var isSkydiveActive = false
+  private var isSkydivePaused = false
+  private var skydiveProcess: Process?
+  private var skydiveStdin: FileHandle?
+  private var skydiveBuffer = Data()
+  private var skydiveOverlay: SkydiveOverlayController!
+  private var skydiveScreenStream: Any?
   private var pollTimer: Timer?
   private var spaceHotKeyRef: EventHotKeyRef?
   private var micHotKeyRef: EventHotKeyRef?
+  private var skydiveHotKeyRef: EventHotKeyRef?
   private var isManualOrbActive = false
   private var isVoiceBusy = false
   private var isInterrupted = false
@@ -1185,9 +1302,17 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
     globalAppDelegate = self
     orbController = SiriOrbWindowController()
+    skydiveOverlay = SkydiveOverlayController()
+    if #available(macOS 12.3, *) {
+      skydiveScreenStream = SkydiveScreenStream()
+    }
     commandBar = CommandBarController(
       onSubmit: { [weak self] text in
-        self?.executeCommand(text, allowFollowUp: false)
+        if self?.isSkydiveActive == true {
+          self?.sendSkydiveMessage(["type": "final", "text": text])
+        } else {
+          self?.executeCommand(text, allowFollowUp: false)
+        }
       },
       onMic: { [weak self] in
         self?.triggerVoiceCommand()
@@ -1211,6 +1336,12 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     }
 
     let menu = NSMenu()
+    skydiveToggleItem = makeItem("Start Skydive Mode (⌥+S)", action: #selector(toggleSkydiveMode), key: "s")
+    menu.addItem(skydiveToggleItem)
+    skydivePauseItem = makeItem("Pause / Resume Skydive", action: #selector(toggleSkydivePause), key: "p")
+    skydivePauseItem.isEnabled = false
+    menu.addItem(skydivePauseItem)
+    menu.addItem(NSMenuItem.separator())
     menu.addItem(makeItem("Speak Command (⌥+M)", action: #selector(triggerVoiceCommand), key: "m"))
     menu.addItem(makeItem("Type Command (⌥+Space)", action: #selector(toggleCommandBar), key: " "))
     wakeToggleItem = makeItem("Wake Word (Jarvis / Wednesday)", action: #selector(toggleWakeWord), key: "w")
@@ -1230,10 +1361,21 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     resumeWakeWordIfNeeded()
 
     NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-      if event.keyCode == 53 && (self?.isManualOrbActive == true || self?.isVoiceBusy == true) {
+      if event.keyCode == 53 && (self?.isManualOrbActive == true || self?.isVoiceBusy == true || self?.isSkydiveActive == true) {
         DispatchQueue.main.async {
-          self?.cancelCurrentActivity()
+          if self?.isSkydiveActive == true {
+            self?.stopSkydiveMode()
+          } else {
+            self?.cancelCurrentActivity()
+          }
         }
+      }
+    }
+
+    NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+      guard let self = self, self.isSkydiveActive, !self.isSkydivePaused else { return }
+      DispatchQueue.main.async {
+        self.sendSkydiveMessage(["type": "manual_takeover"])
       }
     }
 
@@ -1252,6 +1394,254 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
 
     let micID = EventHotKeyID(signature: 0x5745444E, id: 2)
     RegisterEventHotKey(UInt32(kVK_ANSI_M), UInt32(optionKey), micID, GetApplicationEventTarget(), 0, &micHotKeyRef)
+
+    let skydiveID = EventHotKeyID(signature: 0x5745444E, id: 3)
+    RegisterEventHotKey(UInt32(kVK_ANSI_S), UInt32(optionKey), skydiveID, GetApplicationEventTarget(), 0, &skydiveHotKeyRef)
+  }
+
+  @objc func toggleSkydiveMode() {
+    if isSkydiveActive {
+      stopSkydiveMode()
+    } else {
+      startSkydiveMode()
+    }
+  }
+
+  @objc private func toggleSkydivePause() {
+    guard isSkydiveActive else { return }
+    isSkydivePaused.toggle()
+    if isSkydivePaused {
+      speechListener.stop(deliverResult: false)
+      sendSkydiveMessage(["type": "pause"])
+    } else {
+      sendSkydiveMessage(["type": "resume"])
+      listenSkydiveLoop()
+    }
+  }
+
+  private func startSkydiveMode() {
+    cancelCurrentActivity()
+    wakeDetector.stop()
+    isSkydiveActive = true
+    isSkydivePaused = false
+    isManualOrbActive = true
+    skydiveToggleItem.title = "Stop Skydive Mode (⌥+S)"
+    skydiveToggleItem.state = .on
+    skydivePauseItem.isEnabled = true
+
+    if #available(macOS 12.3, *), let stream = skydiveScreenStream as? SkydiveScreenStream {
+      stream.start(fps: 2.0, width: 1280, height: 720) { [weak self] errMsg in
+        DispatchQueue.main.async {
+          self?.orbController.apply(state: "listening", text: errMsg)
+        }
+      }
+    }
+
+    let workerPath = "\(projectRoot)/src/skydive/session-cli.mjs"
+    let task = Process()
+    task.launchPath = "/bin/zsh"
+    task.arguments = ["-c", "cd '\(projectRoot)' && node '\(workerPath)'"]
+    var env = ProcessInfo.processInfo.environment
+    env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    task.environment = env
+
+    let inPipe = Pipe()
+    let outPipe = Pipe()
+    task.standardInput = inPipe
+    task.standardOutput = outPipe
+    task.standardError = FileHandle.nullDevice
+    do {
+      try task.run()
+      skydiveProcess = task
+      skydiveStdin = inPipe.fileHandleForWriting
+      outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+        let data = handle.availableData
+        if data.isEmpty {
+          handle.readabilityHandler = nil
+          return
+        }
+        DispatchQueue.main.async {
+          self?.consumeSkydiveOutput(data)
+        }
+      }
+    } catch {
+      orbController.apply(state: "listening", text: "Failed to start Skydive worker.")
+      stopSkydiveMode()
+      return
+    }
+
+    orbController.apply(state: "listening", text: "Skydive active — speak or type anytime.")
+    listenSkydiveLoop()
+  }
+
+  private func stopSkydiveMode() {
+    guard isSkydiveActive else { return }
+    isSkydiveActive = false
+    isSkydivePaused = false
+    isManualOrbActive = false
+    speechListener.stop(deliverResult: false)
+    bargeInDetector.stop()
+    activeSayProcess?.terminate()
+    activeSayProcess = nil
+    sendSkydiveMessage(["type": "stop"])
+    skydiveProcess?.terminate()
+    skydiveProcess = nil
+    skydiveStdin = nil
+    skydiveBuffer.removeAll()
+    skydiveOverlay.highlight(rect: nil)
+    if #available(macOS 12.3, *), let stream = skydiveScreenStream as? SkydiveScreenStream {
+      stream.stop()
+    }
+    skydiveToggleItem.title = "Start Skydive Mode (⌥+S)"
+    skydiveToggleItem.state = .off
+    skydivePauseItem.isEnabled = false
+    orbController.apply(state: "idle", text: "")
+    resumeWakeWordIfNeeded()
+  }
+
+  private func sendSkydiveMessage(_ payload: [String: Any]) {
+    guard let handle = skydiveStdin,
+          var data = try? JSONSerialization.data(withJSONObject: payload) else {
+      return
+    }
+    data.append(0x0A)
+    handle.write(data)
+  }
+
+  private func consumeSkydiveOutput(_ data: Data) {
+    skydiveBuffer.append(data)
+    while let nl = skydiveBuffer.firstIndex(of: 0x0A) {
+      let lineData = skydiveBuffer.subdata(in: 0..<nl)
+      skydiveBuffer.removeSubrange(0...nl)
+      if let line = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+         !line.isEmpty {
+        handleSkydiveWorkerLine(line)
+      }
+    }
+  }
+
+  private func handleSkydiveWorkerLine(_ line: String) {
+    guard let data = line.data(using: .utf8),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+          let type = obj["type"] as? String else {
+      return
+    }
+
+    if type == "event" {
+      let rawState = (obj["state"] as? String) ?? "listening"
+      let text = (obj["text"] as? String) ?? ""
+      if let rectDict = obj["targetRect"] as? [String: Any],
+         let rx = rectDict["x"] as? Double,
+         let ry = rectDict["y"] as? Double,
+         let rw = rectDict["width"] as? Double,
+         let rh = rectDict["height"] as? Double {
+        skydiveOverlay.highlight(rect: NSRect(x: rx, y: ry, width: rw, height: rh))
+      } else {
+        skydiveOverlay.highlight(rect: nil)
+      }
+
+      if rawState == "paused" {
+        isSkydivePaused = true
+        speechListener.stop(deliverResult: false)
+      }
+      let orbState = (rawState == "understanding" || rawState == "planning" || rawState == "acting" || rawState == "verifying" || rawState == "waiting_approval")
+        ? "thinking"
+        : (rawState == "paused" || rawState == "interrupted" || rawState == "error" ? "idle" : rawState)
+      if rawState == "paused" || rawState == "interrupted" || rawState == "error" || rawState == "waiting_approval" {
+        orbController.apply(state: rawState == "idle" ? "idle" : orbState == "idle" ? "listening" : orbState, text: "[\(rawState.uppercased())] \(text)")
+      } else {
+        orbController.apply(state: orbState, text: text)
+      }
+    } else if type == "speak", let text = obj["text"] as? String, !text.isEmpty {
+      speakSkydiveReply(text)
+    }
+  }
+
+  private func listenSkydiveLoop() {
+    guard isSkydiveActive, !isSkydivePaused else { return }
+    let vadEndSeconds = max(0.9, min(3.0, (Double(ProcessInfo.processInfo.environment["WEDNESDAY_VAD_SILENCE_MS"] ?? "") ?? 1050.0) / 1000.0))
+    speechListener.start(
+      initialIdleSeconds: 12.0,
+      endOfSpeechSeconds: vadEndSeconds,
+      onPartial: { [weak self] partial in
+        guard let self = self, self.isSkydiveActive, !self.isSkydivePaused else { return }
+        self.orbController.apply(state: "listening", text: partial)
+        self.sendSkydiveMessage(["type": "partial", "text": partial])
+      },
+      onComplete: { [weak self] finalText, _ in
+        guard let self = self, self.isSkydiveActive, !self.isSkydivePaused else { return }
+        let trimmed = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+          self.sendSkydiveMessage(["type": "final", "text": trimmed])
+        } else {
+          self.listenSkydiveLoop()
+        }
+      }
+    )
+  }
+
+  private func speakSkydiveReply(_ replyText: String) {
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      guard let self = self, self.isSkydiveActive else { return }
+      let spoken = replyText
+        .replacingOccurrences(of: "&quot;", with: "\"")
+        .replacingOccurrences(of: "&#39;", with: "'")
+        .replacingOccurrences(of: "&amp;", with: "&")
+        .replacingOccurrences(of: "`", with: "")
+        .replacingOccurrences(of: "*", with: "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+
+      DispatchQueue.main.async {
+        self.bargeInDetector.start(
+          interruptOnAnySpeech: false,
+          onWake: { [weak self] _ in
+            guard let self = self, self.isSkydiveActive else { return }
+            self.activeSayProcess?.terminate()
+            self.activeSayProcess = nil
+            self.bargeInDetector.stop()
+            self.sendSkydiveMessage(["type": "interrupt"])
+            self.listenSkydiveLoop()
+          }
+        )
+      }
+
+      let tmpMp3 = "/tmp/wednesday-skydive-say-\(Int(Date().timeIntervalSince1970 * 1000)).mp3"
+      let defaultNeural = self.containsDevanagari(spoken) ? "hi-IN-MadhurNeural" : "en-IN-PrabhatNeural"
+      let neuralVoice = ProcessInfo.processInfo.environment["WEDNESDAY_NEURAL_VOICE"] ?? defaultNeural
+      let edgeBin = self.resolveEdgeTtsBinary()
+
+      var played = false
+      if ProcessInfo.processInfo.environment["WEDNESDAY_TTS"] != "system",
+         self.warmTts.synthesize(text: spoken, voice: neuralVoice, rate: "+12%", outPath: tmpMp3, projectRoot: self.projectRoot, edgeBin: edgeBin),
+         self.isSkydiveActive,
+         FileManager.default.fileExists(atPath: tmpMp3) {
+        let playTask = Process()
+        playTask.launchPath = "/usr/bin/afplay"
+        playTask.arguments = [tmpMp3]
+        self.activeSayProcess = playTask
+        try? playTask.run()
+        playTask.waitUntilExit()
+        played = true
+      }
+      try? FileManager.default.removeItem(atPath: tmpMp3)
+
+      if !played && self.isSkydiveActive {
+        let sayTask = Process()
+        sayTask.launchPath = "/usr/bin/say"
+        sayTask.arguments = ["-v", "Rishi", "-r", "188", spoken]
+        self.activeSayProcess = sayTask
+        try? sayTask.run()
+        sayTask.waitUntilExit()
+      }
+      self.activeSayProcess = nil
+
+      DispatchQueue.main.async {
+        self.bargeInDetector.stop()
+        if self.isSkydiveActive && !self.isSkydivePaused {
+          self.listenSkydiveLoop()
+        }
+      }
+    }
   }
 
   private func resumeWakeWordIfNeeded() {
@@ -1674,12 +2064,14 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   }
 
   @objc private func quitApp() {
+    stopSkydiveMode()
     wakeDetector.stop()
     cancelCurrentActivity()
     NSApplication.shared.terminate(nil)
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    stopSkydiveMode()
     wakeDetector.stop()
     cancelCurrentActivity()
   }
