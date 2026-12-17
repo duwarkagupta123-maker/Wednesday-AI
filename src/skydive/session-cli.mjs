@@ -64,7 +64,7 @@ async function main() {
     runCommand,
     screenContext,
     onEvent: (event) => {
-      if (!stopped) {
+      if (!stopped || event["state"] === "idle") {
         emitJson({ type: "event", ...event });
       }
     },

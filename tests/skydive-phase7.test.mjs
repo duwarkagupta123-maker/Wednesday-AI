@@ -1,6 +1,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ActionRegistry } from "../src/core/action-registry.mjs";
@@ -467,5 +468,79 @@ describe("Phase 7 — Skydive Stability, Cancellation, Verification & Multi-Disp
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it("resets cached screen state on cleanup() so restart analyzes fresh frames", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "wednesday-p73-"));
+    const livePath = join(dir, "frame.png");
+    writeFileSync(livePath, "PNG-1");
+    let visionCalls = 0;
+
+    try {
+      const ctx = new SkydiveScreenContext({
+        liveFramePath: livePath,
+        vision: {
+          name: "mock-vision",
+          async analyze() {
+            visionCalls += 1;
+            return { text: `Frame ${visionCalls}`, provider: "mock-vision" };
+          }
+        },
+        runCommand: async () => ({ code: 0, stdout: "Finder|Desktop", stderr: "" })
+      });
+
+      const first = await ctx.observe();
+      assert.equal(first.provider, "mock-vision");
+      assert.equal(visionCalls, 1);
+
+      ctx.cleanup();
+      assert.equal(existsSync(livePath), false);
+
+      writeFileSync(livePath, "PNG-2");
+      const afterRestart = await ctx.observe();
+      assert.equal(afterRestart.provider, "mock-vision");
+      assert.equal(visionCalls, 2);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("spawns session-cli.mjs worker, handles pause/resume/manual_takeover/stop cleanly, and restarts", async () => {
+    const runWorkerCycle = () =>
+      new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, ["src/skydive/session-cli.mjs"], {
+          stdio: ["pipe", "pipe", "pipe"]
+        });
+        let out = "";
+        child.stdout.on("data", (chunk) => {
+          out += chunk.toString();
+        });
+        child.on("error", reject);
+        child.on("close", (code) => {
+          const lines = out
+            .trim()
+            .split(/\r?\n/)
+            .filter(Boolean)
+            .map((l) => JSON.parse(l));
+          resolve({ code, lines });
+        });
+
+        child.stdin.write(`${JSON.stringify({ type: "pause" })}\n`);
+        child.stdin.write(`${JSON.stringify({ type: "resume" })}\n`);
+        child.stdin.write(`${JSON.stringify({ type: "manual_takeover" })}\n`);
+        child.stdin.write(`${JSON.stringify({ type: "stop" })}\n`);
+        child.stdin.end();
+      });
+
+    const firstRun = await runWorkerCycle();
+    assert.equal(firstRun.code, 0);
+    assert.ok(firstRun.lines.some((m) => m.type === "event" && m.state === "listening"));
+    assert.ok(firstRun.lines.some((m) => m.type === "event" && m.state === "paused"));
+    assert.ok(firstRun.lines.some((m) => m.type === "stop_speech"));
+    assert.ok(firstRun.lines.some((m) => m.type === "event" && m.state === "idle"));
+
+    const secondRun = await runWorkerCycle();
+    assert.equal(secondRun.code, 0);
+    assert.ok(secondRun.lines.some((m) => m.type === "event" && m.state === "listening"));
   });
 });
