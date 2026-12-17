@@ -1,7 +1,7 @@
 /**
- * Phase 3 — Streaming Voice & Preliminary Safe Intent Extraction for Skydive Mode.
- * Allows Wednesday to start safe preliminary work (like opening an app) while the user
- * is still speaking, while strictly blocking incomplete or risky operations.
+ * Priority 6 — Smarter Safe Preliminary Intent Extraction for Skydive Mode.
+ * Supports English, Hindi, and Hinglish partial speech while strictly blocking
+ * incomplete destructive, messaging, payment, or credential operations.
  * @module skydive/voice-stream
  */
 
@@ -10,6 +10,7 @@ const SAFE_APP_MAP = Object.freeze({
   "google chrome": "Google Chrome",
   safari: "Safari",
   youtube: "YouTube",
+  yt: "YouTube",
   spotify: "Spotify",
   notes: "Notes",
   terminal: "Terminal",
@@ -19,12 +20,12 @@ const SAFE_APP_MAP = Object.freeze({
 });
 
 const RISKY_PARTIAL_PATTERN =
-  /\b(?:delete|remove|rm|send|submit|pay|buy|purchase|checkout|transfer|password|security|sudo|format|erase)\b/i;
+  /\b(?:delete|remove|rm|send|submit|pay|buy|purchase|checkout|transfer|password|security|sudo|format|erase|click|type|write|bhej|hata|mitaa)\b/i;
 
 /**
- * Inspect partial streaming speech and extract at most ONE safe preliminary intent
- * (e.g. "Open Chrome and find..." -> open_app("Google Chrome")) while the user keeps speaking.
- * Returns null if the partial phrase is ambiguous or mentions any risky keyword.
+ * Inspect partial streaming speech and extract safe preliminary intents
+ * (e.g. "Open Chrome and find...", "Safari kholo aur YouTube open karo", "Open Spotify and play...").
+ * Never executes consequential or risky operations on partial speech.
  * @param {string} partialTranscript
  * @returns {import("../core/types.mjs").ActionIntent | null}
  */
@@ -34,17 +35,18 @@ export function extractPreliminarySafeIntent(partialTranscript) {
     return null;
   }
 
-  // Match "open <app> and ...", "<app> khol aur ...", "go to <app> ..."
+  // English: "Open Chrome and ...", "Launch Safari, then ...", "Switch to VS Code and ..."
   const openMatch = clean.match(
-    /(?:open|launch|switch\s+to)\s+(google\s+chrome|chrome|safari|youtube|spotify|notes|terminal|finder|vs\s*code|vscode)\b(?:\s+(?:and|aur|then|to|par|pe)\b|\s*,)/i
+    /(?:open|launch|start|switch\s+to)\s+(google\s+chrome|chrome|safari|youtube|yt|spotify|notes|terminal|finder|vs\s*code|vscode)\b(?:\s+(?:and|aur|then|to|par|pe|for)\b|\s*,)/i
   );
   if (openMatch?.[1]) {
     const app = SAFE_APP_MAP[openMatch[1].toLowerCase().replace(/\s+/g, " ")] ?? openMatch[1];
     return Object.freeze({ action: "open_app", params: { app }, rawText: clean });
   }
 
+  // Hinglish / Hindi: "Safari kholo aur ...", "Chrome khol phir ...", "Spotify chalu karo aur ..."
   const hinglishMatch = clean.match(
-    /\b(google\s+chrome|chrome|safari|youtube|spotify|notes|terminal|finder)\s+(?:khol|open\s+kar)\b(?:\s+(?:aur|and|phir)\b|\s*,)/i
+    /\b(google\s+chrome|chrome|safari|youtube|yt|spotify|notes|terminal|finder)\s+(?:kholo|khol|open\s+karo|open\s+kar|chalu\s+karo|chalu\s+kar)\b(?:\s+(?:aur|and|phir|toh)\b|\s*,)/i
   );
   if (hinglishMatch?.[1]) {
     const app = SAFE_APP_MAP[hinglishMatch[1].toLowerCase().replace(/\s+/g, " ")] ?? hinglishMatch[1];

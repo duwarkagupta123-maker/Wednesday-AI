@@ -61,6 +61,21 @@ function makeSession({ allowRisky = false, brainFn } = {}) {
           changed: true,
           screenMs: 5
         };
+      },
+      async verifyActionOutcome() {
+        return {
+          status: "verified",
+          reason: "Verified on screen.",
+          observation: {
+            ok: true,
+            source: "screen_capture_kit",
+            activeApp: "Google Chrome",
+            windowTitle: "YouTube",
+            summary: "YouTube search bar visible.",
+            changed: true,
+            screenMs: 5
+          }
+        };
       }
     },
     onEvent: (ev) => events.push(ev)

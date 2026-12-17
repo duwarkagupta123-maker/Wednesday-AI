@@ -11,9 +11,13 @@ const DEFAULT_TIMEOUT_MS = 10_000;
  * @returns {import("./types.mjs").CommandRunner}
  */
 export function createSystemCommandRunner() {
-  return (cmd, args, timeoutMs = DEFAULT_TIMEOUT_MS) =>
+  return (cmd, args, timeoutMs = DEFAULT_TIMEOUT_MS, signal = undefined) =>
     new Promise((resolve) => {
-      execFile(cmd, [...args], { timeout: timeoutMs, encoding: "utf8" }, (error, stdout, stderr) => {
+      if (signal?.aborted) {
+        resolve({ code: 130, stdout: "", stderr: "Aborted" });
+        return;
+      }
+      execFile(cmd, [...args], { timeout: timeoutMs, encoding: "utf8", signal }, (error, stdout, stderr) => {
         if (!error) {
           resolve({ code: 0, stdout: stdout.trim(), stderr: stderr.trim() });
           return;

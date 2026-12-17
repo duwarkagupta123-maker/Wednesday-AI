@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * Persistent Skydive Mode JSON-line session worker for WednesdayMenuBar.swift.
- * Keeps Node, BrainProviders, ActionRegistry, SafetyGuard, and ScreenContext warm in memory.
+ * Non-blocking Persistent Skydive Mode JSON-line session worker.
+ * Never awaits long-running tasks inside the stdin reader loop so interrupt, pause,
+ * resume, manual_takeover, stop, and plan replacement execute immediately.
  * @module skydive/session-cli
  */
 import { createInterface } from "node:readline";
@@ -80,13 +81,24 @@ async function main() {
 
     const type = typeof msg.type === "string" ? msg.type : "";
     if (type === "partial" && typeof msg.text === "string") {
-      void session.handlePartialSpeech(msg.text);
+      void session.handlePartialSpeech(msg.text).catch(() => {});
     } else if (type === "final" && typeof msg.text === "string") {
-      const res = await session.handleUserInput(msg.text);
-      if (res.message) {
-        chatHistory.appendTurn(msg.text, res.message);
-        emitJson({ type: "speak", text: res.message, metrics: res.metrics });
-      }
+      // Fire-and-forget so stdin reader remains non-blocking for interrupt/pause/stop/redirect
+      void session
+        .handleUserInput(msg.text)
+        .then((res) => {
+          if (!res.stale && res.message) {
+            chatHistory.appendTurn(msg.text, res.message);
+            emitJson({ type: "speak", text: res.message, taskId: res.taskId, metrics: res.metrics });
+          }
+        })
+        .catch((err) => {
+          emitJson({
+            type: "event",
+            state: "error",
+            text: err instanceof Error ? err.message : "Skydive task error."
+          });
+        });
     } else if (type === "pause") {
       session.pause();
     } else if (type === "resume") {

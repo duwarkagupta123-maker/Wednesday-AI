@@ -1164,6 +1164,116 @@ final class SkydiveOverlayController {
   }
 }
 
+final class SkydiveHudController: NSObject {
+  private let panel: NSPanel
+  private let statusLabel: NSTextField
+  private let detailLabel: NSTextField
+  private let pauseBtn: NSButton
+  private let stopBtn: NSButton
+  private let onPauseResume: () -> Void
+  private let onStop: () -> Void
+
+  init(onPauseResume: @escaping () -> Void, onStop: @escaping () -> Void) {
+    self.onPauseResume = onPauseResume
+    self.onStop = onStop
+
+    let width: CGFloat = 560
+    let height: CGFloat = 62
+    let screenFrame = NSScreen.screens.first?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+    let originX = screenFrame.midX - width / 2
+    let originY = screenFrame.maxY - height - 14
+
+    panel = NSPanel(
+      contentRect: NSRect(x: originX, y: originY, width: width, height: height),
+      styleMask: [.borderless, .nonactivatingPanel],
+      backing: .buffered,
+      defer: false
+    )
+    panel.isOpaque = false
+    panel.backgroundColor = .clear
+    panel.hasShadow = true
+    panel.level = .statusBar
+    panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+
+    let bg = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+    bg.material = .hudWindow
+    bg.state = .active
+    bg.wantsLayer = true
+    bg.layer?.cornerRadius = 16
+    bg.layer?.masksToBounds = true
+    bg.layer?.borderWidth = 0.8
+    bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+
+    statusLabel = NSTextField(labelWithString: "SKYDIVE • LISTENING")
+    statusLabel.frame = NSRect(x: 16, y: 34, width: width - 190, height: 18)
+    statusLabel.font = NSFont.systemFont(ofSize: 12, weight: .bold)
+    statusLabel.textColor = .systemCyan
+
+    detailLabel = NSTextField(labelWithString: "Speak or type anytime...")
+    detailLabel.frame = NSRect(x: 16, y: 12, width: width - 190, height: 18)
+    detailLabel.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+    detailLabel.textColor = .white
+    detailLabel.lineBreakMode = .byTruncatingTail
+
+    pauseBtn = NSButton(frame: NSRect(x: width - 164, y: 16, width: 78, height: 30))
+    pauseBtn.title = "Pause"
+    pauseBtn.bezelStyle = .rounded
+
+    stopBtn = NSButton(frame: NSRect(x: width - 80, y: 16, width: 66, height: 30))
+    stopBtn.title = "Stop"
+    stopBtn.bezelStyle = .rounded
+
+    super.init()
+    pauseBtn.target = self
+    pauseBtn.action = #selector(handlePauseResume)
+    stopBtn.target = self
+    stopBtn.action = #selector(handleStop)
+
+    bg.addSubview(statusLabel)
+    bg.addSubview(detailLabel)
+    bg.addSubview(pauseBtn)
+    bg.addSubview(stopBtn)
+    panel.contentView = bg
+    panel.orderOut(nil)
+  }
+
+  @objc private func handlePauseResume() {
+    onPauseResume()
+  }
+
+  @objc private func handleStop() {
+    onStop()
+  }
+
+  func update(
+    state: String,
+    activeApp: String,
+    agentControlling: Bool,
+    currentTask: String,
+    completedCount: Int,
+    remainingCount: Int,
+    text: String,
+    paused: Bool
+  ) {
+    if state == "idle" {
+      panel.orderOut(nil)
+      return
+    }
+    let ctrl = agentControlling ? "Agent Control" : "You Have Control"
+    let appPart = activeApp.isEmpty ? "" : " • \(activeApp)"
+    statusLabel.stringValue = "SKYDIVE • \(state.uppercased())\(appPart) • \(ctrl)"
+    let progress = (completedCount + remainingCount) > 0 ? "[\(completedCount)/\(completedCount + remainingCount)] " : ""
+    let line = currentTask.isEmpty ? text : "\(progress)\(currentTask) — \(text)"
+    detailLabel.stringValue = line
+    pauseBtn.title = paused ? "Resume" : "Pause"
+    panel.orderFrontRegardless()
+  }
+
+  func hide() {
+    panel.orderOut(nil)
+  }
+}
+
 final class WarmTtsClient {
   private let lock = NSLock()
   private var process: Process?
@@ -1283,10 +1393,12 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   private var wakeEnabled = true
   private var isSkydiveActive = false
   private var isSkydivePaused = false
+  private var isSkydiveAgentControlling = false
   private var skydiveProcess: Process?
   private var skydiveStdin: FileHandle?
   private var skydiveBuffer = Data()
   private var skydiveOverlay: SkydiveOverlayController!
+  private var skydiveHud: SkydiveHudController!
   private var skydiveScreenStream: Any?
   private var pollTimer: Timer?
   private var spaceHotKeyRef: EventHotKeyRef?
@@ -1303,6 +1415,14 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     globalAppDelegate = self
     orbController = SiriOrbWindowController()
     skydiveOverlay = SkydiveOverlayController()
+    skydiveHud = SkydiveHudController(
+      onPauseResume: { [weak self] in
+        self?.toggleSkydivePause()
+      },
+      onStop: { [weak self] in
+        self?.stopSkydiveMode()
+      }
+    )
     if #available(macOS 12.3, *) {
       skydiveScreenStream = SkydiveScreenStream()
     }
@@ -1361,13 +1481,20 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     resumeWakeWordIfNeeded()
 
     NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
-      if event.keyCode == 53 && (self?.isManualOrbActive == true || self?.isVoiceBusy == true || self?.isSkydiveActive == true) {
+      guard let self = self else { return }
+      if event.keyCode == 53 && (self.isManualOrbActive || self.isVoiceBusy || self.isSkydiveActive) {
         DispatchQueue.main.async {
-          if self?.isSkydiveActive == true {
-            self?.stopSkydiveMode()
+          if self.isSkydiveActive {
+            self.stopSkydiveMode()
           } else {
-            self?.cancelCurrentActivity()
+            self.cancelCurrentActivity()
           }
+        }
+        return
+      }
+      if self.isSkydiveActive && !self.isSkydivePaused && self.isSkydiveAgentControlling {
+        DispatchQueue.main.async {
+          self.sendSkydiveMessage(["type": "manual_takeover"])
         }
       }
     }
@@ -1489,6 +1616,8 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     skydiveStdin = nil
     skydiveBuffer.removeAll()
     skydiveOverlay.highlight(rect: nil)
+    skydiveHud.hide()
+    isSkydiveAgentControlling = false
     if #available(macOS 12.3, *), let stream = skydiveScreenStream as? SkydiveScreenStream {
       stream.stop()
     }
@@ -1538,12 +1667,31 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
         skydiveOverlay.highlight(rect: NSRect(x: rx, y: ry, width: rw, height: rh))
       } else {
         skydiveOverlay.highlight(rect: nil)
+    skydiveHud.hide()
+    isSkydiveAgentControlling = false
       }
 
       if rawState == "paused" {
         isSkydivePaused = true
+        isSkydiveAgentControlling = false
         speechListener.stop(deliverResult: false)
+      } else {
+        isSkydiveAgentControlling = (obj["agentControlling"] as? Bool) ?? false
       }
+      let activeApp = (obj["activeApp"] as? String) ?? ""
+      let currentTask = (obj["currentTask"] as? String) ?? ""
+      let completedCount = (obj["completedSteps"] as? [Any])?.count ?? 0
+      let remainingCount = (obj["remainingSteps"] as? [Any])?.count ?? 0
+      skydiveHud.update(
+        state: rawState,
+        activeApp: activeApp,
+        agentControlling: isSkydiveAgentControlling,
+        currentTask: currentTask,
+        completedCount: completedCount,
+        remainingCount: remainingCount,
+        text: text,
+        paused: isSkydivePaused
+      )
       let orbState = (rawState == "understanding" || rawState == "planning" || rawState == "acting" || rawState == "verifying" || rawState == "waiting_approval")
         ? "thinking"
         : (rawState == "paused" || rawState == "interrupted" || rawState == "error" ? "idle" : rawState)

@@ -1,7 +1,7 @@
 /**
- * Phase 2 — Real-Time Screen Understanding for Skydive Mode.
- * Consumes live ScreenCaptureKit frame snapshots (when available) or screencapture fallback,
- * tracks active app/window, detects UI elements, and measures capture/vision latency.
+ * Priority 3 & 4 — Real-Time Screen Understanding & Verification for Skydive Mode.
+ * Consumes ScreenCaptureKit frames, detects stale/unchanged frames, queries macOS
+ * Accessibility elements first, maps Retina/multi-monitor coordinates, and verifies actions.
  * @module skydive/screen-stream
  */
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
@@ -12,7 +12,8 @@ import { HybridVisionProvider } from "../vision/vision-provider.mjs";
 export const DEFAULT_SKYDIVE_FRAME_PATH = join(tmpdir(), "wednesday-skydive-frame.png");
 
 /**
- * Manages live screen observation, multi-display metadata, and change detection.
+ * Manages live screen observation, Accessibility lookup, multi-monitor Retina mapping,
+ * and post-action verification.
  */
 export class SkydiveScreenContext {
   /** @type {import("../core/types.mjs").CommandRunner} */
@@ -22,7 +23,9 @@ export class SkydiveScreenContext {
   /** @type {string} */
   #liveFramePath;
   /** @type {number} */
-  #lastFrameMtimeMs = 0;
+  #lastAnalyzedMtimeMs = 0;
+  /** @type {string} */
+  #lastWindowKey = "";
   /** @type {string} */
   #lastSummary = "";
 
@@ -61,15 +64,15 @@ export class SkydiveScreenContext {
   }
 
   /**
-   * Query connected displays and backing scale factors.
-   * @returns {Promise<readonly { index: number, width: number, height: number, scale: number }[]>}
+   * Query connected displays with bounds and Retina backingScaleFactor.
+   * @returns {Promise<readonly { index: number, x: number, y: number, width: number, height: number, scale: number }[]>}
    */
   async getDisplays() {
     try {
       const swiftCode = [
         "import AppKit",
         "for (idx, scr) in NSScreen.screens.enumerated() {",
-        '  print("\\(idx):\\(Int(scr.frame.width))x\\(Int(scr.frame.height))@\\(scr.backingScaleFactor)")',
+        '  print("\\(idx):\\(Int(scr.frame.origin.x)),\\(Int(scr.frame.origin.y)),\\(Int(scr.frame.width))x\\(Int(scr.frame.height))@\\(scr.backingScaleFactor)")',
         "}"
       ].join("\n");
       const out = await this.#runCommand("swift", ["-e", swiftCode]);
@@ -80,16 +83,29 @@ export class SkydiveScreenContext {
         .trim()
         .split(/\r?\n/)
         .map((line) => {
-          const m = line.match(/^(\d+):(\d+)x(\d+)@([\d.]+)$/);
-          if (!m) {
-            return null;
+          const full = line.match(/^(\d+):(-?\d+),(-?\d+),(\d+)x(\d+)@([\d.]+)$/);
+          if (full) {
+            return {
+              index: Number(full[1]),
+              x: Number(full[2]),
+              y: Number(full[3]),
+              width: Number(full[4]),
+              height: Number(full[5]),
+              scale: Number(full[6])
+            };
           }
-          return {
-            index: Number(m[1]),
-            width: Number(m[2]),
-            height: Number(m[3]),
-            scale: Number(m[4])
-          };
+          const simple = line.match(/^(\d+):(\d+)x(\d+)@([\d.]+)$/);
+          if (simple) {
+            return {
+              index: Number(simple[1]),
+              x: 0,
+              y: 0,
+              width: Number(simple[2]),
+              height: Number(simple[3]),
+              scale: Number(simple[4])
+            };
+          }
+          return null;
         })
         .filter((d) => d !== null);
     } catch {
@@ -98,44 +114,141 @@ export class SkydiveScreenContext {
   }
 
   /**
-   * Capture or reuse the latest live ScreenCaptureKit frame and analyze it.
-   * Avoids redundant screencapture calls when a fresh live stream frame exists.
-   * @param {{ question?: string, maxFrameAgeMs?: number }} [options]
-   * @returns {Promise<{
-   *   ok: boolean,
-   *   source: "screen_capture_kit" | "screencapture" | "none",
-   *   activeApp: string,
-   *   windowTitle: string,
-   *   summary: string,
-   *   changed: boolean,
-   *   screenMs: number,
-   *   provider?: string,
-   *   error?: string
-   * }>}
+   * Map a global point (x, y) to the monitor it belongs to and compute Retina pixel coordinates.
+   * @param {number} x
+   * @param {number} y
+   * @param {readonly { index: number, x?: number, y?: number, width: number, height: number, scale: number }[]} displays
+   * @returns {{ valid: boolean, displayIndex: number, scale: number, retinaX: number, retinaY: number }}
+   */
+  mapToDisplay(x, y, displays) {
+    for (const d of displays) {
+      const dx = d.x ?? 0;
+      const dy = d.y ?? 0;
+      if (x >= dx && x < dx + d.width && y >= dy && y < dy + d.height) {
+        return {
+          valid: true,
+          displayIndex: d.index,
+          scale: d.scale,
+          retinaX: Math.round((x - dx) * d.scale),
+          retinaY: Math.round((y - dy) * d.scale)
+        };
+      }
+    }
+    return { valid: false, displayIndex: -1, scale: 1, retinaX: Math.round(x), retinaY: Math.round(y) };
+  }
+
+  /**
+   * Inspect structured UI elements (buttons, text fields, menus) via macOS Accessibility API.
+   * @param {number} [limit]
+   * @returns {Promise<readonly { role: string, title: string, x: number, y: number, width: number, height: number }[]>}
+   */
+  async getAccessibilityElements(limit = 12) {
+    const script = [
+      'tell application "System Events"',
+      "  set frontApp to first application process whose frontmost is true",
+      "  tell frontApp",
+      "    try",
+      "      set outList to {}",
+      "      set elems to (entire contents of front window whose (role is \"AXButton\" or role is \"AXTextField\" or role is \"AXPopUpButton\" or role is \"AXMenuItem\"))",
+      `      set maxN to ${Math.max(1, Math.min(25, limit))}`,
+      "      if (count of elems) < maxN then set maxN to (count of elems)",
+      "      repeat with i from 1 to maxN",
+      "        set el to item i of elems",
+      "        set r to role of el",
+      '        set t to ""',
+      '        try\n          set t to (title of el as string)\n        end try',
+      '        if t is "" then\n          try\n            set t to (description of el as string)\n          end try\n        end if',
+      "        set p to position of el",
+      "        set s to size of el",
+      '        set end of outList to r & "|" & t & "|" & (item 1 of p) & "|" & (item 2 of p) & "|" & (item 1 of s) & "|" & (item 2 of s)',
+      "      end repeat",
+      "      set AppleScript's text item delimiters to linefeed",
+      "      return outList as string",
+      "    end try",
+      "  end tell",
+      "end tell"
+    ].join("\n");
+
+    try {
+      const out = await this.#runCommand("osascript", ["-e", script], 4000);
+      if (out.code !== 0 || !out.stdout.trim()) {
+        return [];
+      }
+      return out.stdout
+        .trim()
+        .split(/\r?\n/)
+        .map((line) => {
+          const [role = "", title = "", x = "0", y = "0", w = "0", h = "0"] = line.split("|");
+          return {
+            role: role.trim(),
+            title: title.trim(),
+            x: Number(x) || 0,
+            y: Number(y) || 0,
+            width: Number(w) || 0,
+            height: Number(h) || 0
+          };
+        })
+        .filter((el) => el.role);
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Capture or reuse the latest live ScreenCaptureKit frame, skipping redundant vision
+   * calls when neither frame mtime nor active window changed.
+   * @param {{ question?: string, maxFrameAgeMs?: number, forceAnalyze?: boolean, includeElements?: boolean }} [options]
    */
   async observe(options = {}) {
     const startedAt = performance.now();
-    const maxAgeMs = options.maxFrameAgeMs ?? 1500;
+    const maxAgeMs = options.maxFrameAgeMs ?? 2000;
     const question =
       options.question?.trim() ||
       "Describe the active UI, visible buttons, text fields, dialogs, and current state concisely in 1-2 sentences.";
 
     const win = await this.getActiveWindow();
+    const windowKey = `${win.activeApp}|${win.windowTitle}`;
     let framePath = "";
+    let frameMtimeMs = 0;
+    let frameAgeMs = 0;
     let source = /** @type {"screen_capture_kit" | "screencapture" | "none"} */ ("none");
     let transient = false;
 
     if (existsSync(this.#liveFramePath)) {
       try {
         const stat = statSync(this.#liveFramePath);
-        if (Date.now() - stat.mtimeMs <= maxAgeMs && stat.size > 0) {
+        frameAgeMs = Math.max(0, Date.now() - stat.mtimeMs);
+        if (frameAgeMs <= maxAgeMs && stat.size > 0) {
           framePath = this.#liveFramePath;
+          frameMtimeMs = stat.mtimeMs;
           source = "screen_capture_kit";
-          this.#lastFrameMtimeMs = stat.mtimeMs;
         }
       } catch {
         // Fall back to transient screencapture below.
       }
+    }
+
+    // Avoid redundant Vision API calls if frame and window have not changed
+    if (
+      source === "screen_capture_kit" &&
+      !options.forceAnalyze &&
+      frameMtimeMs === this.#lastAnalyzedMtimeMs &&
+      windowKey === this.#lastWindowKey &&
+      this.#lastSummary
+    ) {
+      return {
+        ok: true,
+        source,
+        activeApp: win.activeApp,
+        windowTitle: win.windowTitle,
+        summary: this.#lastSummary,
+        changed: false,
+        frameAgeMs,
+        stale: false,
+        elements: [],
+        provider: "cached-frame",
+        screenMs: Math.round(performance.now() - startedAt)
+      };
     }
 
     if (!framePath) {
@@ -149,6 +262,9 @@ export class SkydiveScreenContext {
           windowTitle: win.windowTitle,
           summary: "",
           changed: false,
+          frameAgeMs: -1,
+          stale: true,
+          elements: [],
           screenMs: Math.round(performance.now() - startedAt),
           error: cap.stderr || "Screen capture failed. Check Screen Recording permission in System Settings."
         };
@@ -159,6 +275,7 @@ export class SkydiveScreenContext {
     }
 
     try {
+      const elements = options.includeElements ? await this.getAccessibilityElements(10) : [];
       let summary = "";
       let provider = "accessibility-metadata";
       try {
@@ -171,7 +288,9 @@ export class SkydiveScreenContext {
           : "Screen captured.";
       }
 
-      const changed = summary !== this.#lastSummary || this.#lastFrameMtimeMs > 0;
+      const changed = summary !== this.#lastSummary || windowKey !== this.#lastWindowKey;
+      this.#lastAnalyzedMtimeMs = frameMtimeMs || Date.now();
+      this.#lastWindowKey = windowKey;
       this.#lastSummary = summary;
 
       return {
@@ -181,6 +300,9 @@ export class SkydiveScreenContext {
         windowTitle: win.windowTitle,
         summary,
         changed,
+        frameAgeMs,
+        stale: false,
+        elements,
         provider,
         screenMs: Math.round(performance.now() - startedAt)
       };
@@ -192,7 +314,68 @@ export class SkydiveScreenContext {
   }
 
   /**
-   * Read raw bytes of the current live frame if available (for multimodal providers).
+   * Verify whether an executed UI action produced its intended effect on screen.
+   * @param {{
+   *   intent: import("../core/types.mjs").ActionIntent,
+   *   beforeApp: string,
+   *   beforeWindow: string,
+   *   beforeSummary: string
+   * }} ctx
+   * @returns {Promise<{ status: "verified" | "failed" | "uncertain", reason: string, observation: Awaited<ReturnType<SkydiveScreenContext["observe"]>> }>}
+   */
+  async verifyActionOutcome({ intent, beforeApp, beforeWindow, beforeSummary }) {
+    const observation = await this.observe({
+      forceAnalyze: true,
+      question: `We just ran '${intent.action}' with ${JSON.stringify(intent.params ?? {})}. Did the screen update as intended? Answer concisely.`
+    });
+
+    if (!observation.ok) {
+      return {
+        status: "uncertain",
+        reason: observation.error || "Could not capture updated screen to verify.",
+        observation
+      };
+    }
+
+    if (intent.action === "open_app") {
+      const targetApp = String(intent.params?.["app"] ?? "").toLowerCase();
+      const observedLower = observation.activeApp.toLowerCase();
+      const summaryLower = observation.summary.toLowerCase();
+      if (targetApp && (observedLower.includes(targetApp) || targetApp.includes(observedLower) && observedLower.length > 2 || summaryLower.includes(targetApp))) {
+        return {
+          status: "verified",
+          reason: `Confirmed ${observation.activeApp || targetApp} is active on screen.`,
+          observation
+        };
+      }
+      return {
+        status: "failed",
+        reason: `Expected '${intent.params?.["app"]}' to be active, but active window is '${observation.activeApp || "unknown"}'.`,
+        observation
+      };
+    }
+
+    const windowChanged =
+      observation.activeApp !== beforeApp || observation.windowTitle !== beforeWindow;
+    const summaryChanged = Boolean(observation.summary && observation.summary !== beforeSummary);
+
+    if (windowChanged || summaryChanged) {
+      return {
+        status: "verified",
+        reason: `Screen updated (${observation.activeApp || "Desktop"}${observation.windowTitle ? ` — ${observation.windowTitle}` : ""}).`,
+        observation
+      };
+    }
+
+    return {
+      status: "uncertain",
+      reason: `No visible screen change detected after '${intent.action}'.`,
+      observation
+    };
+  }
+
+  /**
+   * Read raw bytes of the current live frame if available.
    * @returns {Buffer | null}
    */
   readLiveFrameBuffer() {
