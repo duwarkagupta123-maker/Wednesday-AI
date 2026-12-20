@@ -227,19 +227,21 @@ describe("Wednesday Core Swift InputAutomationSocketServer (#if TESTING binary)"
       assert.equal(dragDowns, dragUps);
       assert.ok(events.every((e) => e.userData === 0x5745444e));
 
-      // 8) Per-connection queue cap (16) -> 17th queued command returns queue_full
+      // 8) Per-connection queue cap (16) -> 17th/18th queued commands return queue_full
       const queuePromises = [];
       for (let i = 20; i < 38; i += 1) {
-        queuePromises.push(
-          sendJson(s1, {
-            id: i,
-            cmd: "drag",
-            params: { startX: 10, startY: 10, endX: 30, endY: 30, steps: 2, delayMs: 40, deadlineMs: Date.now() + 3000 }
-          })
-        );
+        const dragParams =
+          i === 20
+            ? { startX: 10, startY: 10, endX: 30, endY: 30, steps: 5, delayMs: 40, deadlineMs: Date.now() + 3000 }
+            : { startX: 10, startY: 10, endX: 30, endY: 30, steps: 1, delayMs: 0, deadlineMs: Date.now() + 3000 };
+        queuePromises.push(sendJson(s1, { id: i, cmd: "drag", params: dragParams }));
       }
       const qResults = await Promise.all(queuePromises);
       assert.ok(qResults.some((r) => r.ok === false && r.message === "queue_full"));
+      const rejectedIds = qResults
+        .filter((r) => r.ok === false && r.message === "queue_full")
+        .map((r) => r.id);
+      assert.deepEqual(rejectedIds, [36, 37]);
 
       s1.destroy();
       s2.destroy();
