@@ -42,6 +42,7 @@
  * @typedef {Object} ActionContext
  * @property {CommandRunner} runCommand
  * @property {(intent: ActionIntent) => Promise<ActionResult>} executeIntent
+ * @property {AbortSignal} [signal]
  */
 
 /**

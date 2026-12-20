@@ -41,22 +41,42 @@ export class ExecutionLoop {
   /**
    * Execute a single ActionIntent through SafetyGuard and ActionRegistry.
    * @param {import("../core/types.mjs").ActionIntent} intent
+   * @param {{ parentAuthorized?: boolean, parentAction?: string, runCommand?: import("../core/types.mjs").CommandRunner, signal?: AbortSignal }} [options]
    * @returns {Promise<import("../core/types.mjs").ActionResult>}
    */
-  async executeIntent(intent) {
+  async executeIntent(intent, options = {}) {
+    if (options.signal?.aborted) {
+      return { ok: false, message: "Cancelled." };
+    }
     const handler = this.#registry.get(intent.action);
     if (!handler) {
       return { ok: false, message: `Unknown action '${intent.action}'.` };
     }
 
-    const auth = await this.#safetyGuard.authorize(handler, intent);
-    if (!auth.allowed) {
-      return { ok: false, message: `Blocked by Safety Guard (${auth.reason}).` };
+    if (options.parentAuthorized) {
+      this.#safetyGuard.recordParentAuthorized(handler, options.parentAction ?? "parent");
+    } else {
+      const auth = await this.#safetyGuard.authorize(handler, intent);
+      if (!auth.allowed) {
+        return { ok: false, message: `Blocked by Safety Guard (${auth.reason}).` };
+      }
     }
 
+    if (options.signal?.aborted) {
+      return { ok: false, message: "Cancelled." };
+    }
+
+    const runner = options.runCommand ?? this.#runCommand;
     return handler.execute(intent.params, {
-      runCommand: this.#runCommand,
-      executeIntent: (nested) => this.executeIntent(nested)
+      runCommand: runner,
+      signal: options.signal,
+      executeIntent: (nested) =>
+        this.executeIntent(nested, {
+          parentAuthorized: true,
+          parentAction: intent.action,
+          runCommand: runner,
+          signal: options.signal
+        })
     });
   }
 
@@ -107,6 +127,9 @@ export class ExecutionLoop {
       }
 
       results.push(result);
+      if (!replanFn) {
+        break;
+      }
     }
 
     return Object.freeze({

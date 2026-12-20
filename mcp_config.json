@@ -6,7 +6,20 @@
       "args": [
         "/Users/duwarakagupta/Downloads/Wednesday/src/mcp/server.mjs"
       ],
-      "note": "Wednesday zero-dependency MCP server exposing macOS & Screen actions."
+      "exposedActions": [
+        "wednesday_run",
+        "active_window",
+        "remember_note",
+        "recall_notes",
+        "forget_note",
+        "add_task",
+        "list_tasks",
+        "complete_task",
+        "play_spotify",
+        "play_youtube",
+        "pause_media"
+      ],
+      "note": "Wednesday zero-dependency MCP server exposing allowlisted macOS & Memory/Media actions."
     },
     "filesystem-wednesday": {
       "command": "npx",

@@ -31,18 +31,32 @@ export class SafetyGuard {
    * @returns {Promise<{ allowed: boolean, reason: string }>}
    */
   async authorize(handler, intent) {
-    if (handler.riskLevel === "safe") {
-      this.#record(handler.name, handler.riskLevel, true, "Auto-approved (safe)");
+    const effectiveRisk =
+      typeof (/** @type {{ getRiskLevel?: (params: Record<string, unknown>) => import("./types.mjs").RiskLevel }} */ (handler)).getRiskLevel === "function"
+        ? /** @type {{ getRiskLevel: (params: Record<string, unknown>) => import("./types.mjs").RiskLevel }} */ (handler).getRiskLevel(intent.params)
+        : handler.riskLevel;
+
+    if (effectiveRisk === "safe") {
+      this.#record(handler.name, effectiveRisk, true, "Auto-approved (safe)");
       return { allowed: true, reason: "Auto-approved (safe)" };
     }
 
-    const label = handler.riskLevel === "destructive" ? "HIGH RISK" : "CONFIRM";
+    const label = effectiveRisk === "destructive" ? "HIGH RISK" : "CONFIRM";
     const summary = `[${label}] Run '${handler.name}' with ${JSON.stringify(intent.params)}?`;
-    const approved = await this.#confirmPrompt(summary, intent, handler.riskLevel);
+    const approved = await this.#confirmPrompt(summary, intent, effectiveRisk);
 
     const reason = approved ? "Approved by user" : "Declined by user";
-    this.#record(handler.name, handler.riskLevel, approved, reason);
+    this.#record(handler.name, effectiveRisk, approved, reason);
     return { allowed: approved, reason };
+  }
+
+  /**
+   * Record a nested action pre-authorized by an already-approved parent action.
+   * @param {import("./types.mjs").ActionHandler} handler
+   * @param {string} parentAction
+   */
+  recordParentAuthorized(handler, parentAction) {
+    this.#record(handler.name, handler.riskLevel, true, `Authorized via parent: ${parentAction}`);
   }
 
   /**

@@ -20,7 +20,7 @@ const SAFE_APP_MAP = Object.freeze({
 });
 
 const RISKY_PARTIAL_PATTERN =
-  /\b(?:delete|remove|rm|send|submit|pay|buy|purchase|checkout|transfer|password|security|sudo|format|erase|click|type|write|bhej|hata|mitaa)\b/i;
+  /\b(?:delete|remove|rm|send|submit|pay|buy|purchase|checkout|transfer|password|security|sudo|format|erase|click|type|write|press|hotkey|shortcut|quit|close|bhej|hata|mitaa)\b/i;
 
 /**
  * Inspect partial streaming speech and extract safe preliminary intents

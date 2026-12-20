@@ -9,6 +9,7 @@ import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HybridVisionProvider } from "../vision/vision-provider.mjs";
+import { defaultInputSocketClient } from "../actions/input-socket-client.mjs";
 
 export const DEFAULT_SKYDIVE_FRAME_PATH = join(tmpdir(), "wednesday-skydive-frame.png");
 
@@ -19,6 +20,8 @@ export const DEFAULT_SKYDIVE_FRAME_PATH = join(tmpdir(), "wednesday-skydive-fram
 export class SkydiveScreenContext {
   /** @type {import("../core/types.mjs").CommandRunner} */
   #runCommand;
+  /** @type {import("../actions/input-socket-client.mjs").InputSocketClient} */
+  #inputClient;
   /** @type {HybridVisionProvider} */
   #vision;
   /** @type {string} */
@@ -35,13 +38,21 @@ export class SkydiveScreenContext {
   /**
    * @param {{
    *   runCommand: import("../core/types.mjs").CommandRunner,
+   *   inputClient?: import("../actions/input-socket-client.mjs").InputSocketClient,
    *   vision?: HybridVisionProvider,
    *   fetchFn?: typeof fetch,
    *   liveFramePath?: string
    * }} deps
    */
-  constructor({ runCommand, vision, fetchFn, liveFramePath = DEFAULT_SKYDIVE_FRAME_PATH }) {
+  constructor({
+    runCommand,
+    inputClient = defaultInputSocketClient,
+    vision,
+    fetchFn,
+    liveFramePath = DEFAULT_SKYDIVE_FRAME_PATH
+  }) {
     this.#runCommand = runCommand;
+    this.#inputClient = inputClient;
     this.#vision = vision ?? new HybridVisionProvider({ fetchFn });
     this.#liveFramePath = liveFramePath;
   }
@@ -73,6 +84,24 @@ export class SkydiveScreenContext {
    */
   async getDisplays() {
     try {
+      const sockRes = await this.#inputClient.request("display_info", {});
+      if (!sockRes.fallback) {
+        const data = /** @type {{ displays?: readonly { index: number, x?: number, y?: number, width: number, height: number, scale: number }[] } | undefined} */ (
+          sockRes.data
+        );
+        if (sockRes.ok && Array.isArray(data?.displays)) {
+          return data.displays.map((d, idx) => ({
+            index: typeof d.index === "number" ? d.index : idx,
+            x: typeof d.x === "number" ? d.x : 0,
+            y: typeof d.y === "number" ? d.y : 0,
+            width: Number(d.width),
+            height: Number(d.height),
+            scale: Number(d.scale || 1)
+          }));
+        }
+        return [];
+      }
+
       const swiftCode = [
         "import AppKit",
         "import CoreGraphics",

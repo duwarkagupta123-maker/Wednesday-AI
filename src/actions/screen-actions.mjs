@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { existsSync, rmSync } from "node:fs";
 import { HybridVisionProvider } from "../vision/vision-provider.mjs";
 import { SkydiveScreenContext } from "../skydive/screen-stream.mjs";
+import { containsSensitiveSecret } from "../memory/memory-store.mjs";
+import { defaultInputSocketClient } from "./input-socket-client.mjs";
 
 /** Synthetic CGEvent user-data tag ("WEDN") so Wednesday ignores its own input during manual takeover. */
 export const WEDNESDAY_SYNTHETIC_EVENT_TAG = 0x5745444e;
@@ -22,11 +24,29 @@ const KEY_CODES = Object.freeze({
   delete: 51,
   escape: 53,
   esc: 53,
+  pageup: 116,
+  page_up: 116,
+  pagedown: 121,
+  page_down: 121,
   left: 123,
   right: 124,
   down: 125,
   up: 126
 });
+
+const HARMLESS_KEYS = new Set([
+  "up",
+  "down",
+  "left",
+  "right",
+  "tab",
+  "escape",
+  "esc",
+  "pageup",
+  "page_up",
+  "pagedown",
+  "page_down"
+]);
 
 /** @type {Readonly<Record<string, string>>} */
 const MODIFIER_MAP = Object.freeze({
@@ -118,7 +138,7 @@ function validateCoords(rawX, rawY) {
  * @param {{ xKey?: string, yKey?: string }} [keys]
  * @returns {Promise<{ ok: true, x: number, y: number, displayIndex?: number, scale?: number } | { ok: false, message: string }>}
  */
-async function resolveDisplayPoint(params, runCommand, keys = {}) {
+async function resolveDisplayPoint(params, runCommand, keys = {}, inputClient = defaultInputSocketClient) {
   const xKey = keys.xKey ?? "x";
   const yKey = keys.yKey ?? "y";
   const pt = validateCoords(params[xKey], params[yKey]);
@@ -140,7 +160,7 @@ async function resolveDisplayPoint(params, runCommand, keys = {}) {
     return { ok: true, x: pt.x, y: pt.y };
   }
 
-  const screenCtx = new SkydiveScreenContext({ runCommand });
+  const screenCtx = new SkydiveScreenContext({ runCommand, inputClient });
   const displays = await screenCtx.getDisplays();
   if (displays.length === 0) {
     if (pt.x < 0 || pt.y < 0 || typeof requestedDisplay === "number") {
@@ -181,6 +201,7 @@ async function resolveDisplayPoint(params, runCommand, keys = {}) {
  */
 function buildTaggedCGEventScript(lines) {
   return [
+    "import Foundation",
     "import CoreGraphics",
     "let wednesdayTag: Int64 = 0x5745444E",
     "func postTagged(_ ev: CGEvent?) {",
@@ -189,6 +210,34 @@ function buildTaggedCGEventScript(lines) {
     "}",
     ...lines
   ].join("\n");
+}
+
+/**
+ * Convert vision-returned coordinates (logical, physical, 0-1 normalized, or 0-1000 normalized) to logical points.
+ * @param {Record<string, unknown>} parsed
+ * @param {{ logicalWidth: number, logicalHeight: number, pixelScale: number }} metrics
+ * @returns {{ x: number, y: number } | null}
+ */
+function normalizeVisionCoords(parsed, { logicalWidth, logicalHeight, pixelScale }) {
+  if (Array.isArray(parsed["box_2d"]) && parsed["box_2d"].length === 4) {
+    const [yMin, xMin, yMax, xMax] = parsed["box_2d"].map(Number);
+    if ([yMin, xMin, yMax, xMax].every(Number.isFinite)) {
+      return validateCoords(((xMin + xMax) / 2 / 1000) * logicalWidth, ((yMin + yMax) / 2 / 1000) * logicalHeight);
+    }
+  }
+  const rawX = Number(parsed["x"]);
+  const rawY = Number(parsed["y"]);
+  if (!Number.isFinite(rawX) || !Number.isFinite(rawY)) {
+    return null;
+  }
+  if (rawX >= 0 && rawY >= 0 && rawX <= 1 && rawY <= 1 && (rawX < 1 || rawY < 1 || parsed["normalized"] === true)) {
+    return validateCoords(rawX * logicalWidth, rawY * logicalHeight);
+  }
+  if (parsed["coordinateScale"] === 1000 || parsed["normalized"] === 1000) {
+    return validateCoords((rawX / 1000) * logicalWidth, (rawY / 1000) * logicalHeight);
+  }
+  const scale = pixelScale > 1 ? pixelScale : 1;
+  return validateCoords(rawX / scale, rawY / scale);
 }
 
 /**
@@ -228,13 +277,48 @@ async function locateViaAccessibility(description, runCommand) {
 }
 
 /**
+ * Execute a native input/display command over the persistent Wednesday socket,
+ * falling back to `swift -e` ONLY when the socket is unavailable before sending.
+ * @param {import("./input-socket-client.mjs").InputSocketClient} inputClient
+ * @param {import("../core/types.mjs").ActionContext} ctx
+ * @param {{
+ *   cmd: string,
+ *   params: Record<string, unknown>,
+ *   fallbackSwift: () => string,
+ *   formatResult: (socketData: unknown) => { message: string, data?: unknown },
+ *   formatSwiftResult: (out: import("../core/types.mjs").CommandOutput) => import("../core/types.mjs").ActionResult
+ * }} spec
+ * @returns {Promise<import("../core/types.mjs").ActionResult>}
+ */
+async function runSocketOrSwift(inputClient, ctx, spec) {
+  const sockRes = await inputClient.request(spec.cmd, spec.params, { signal: ctx.signal });
+  if (sockRes.aborted) {
+    return { ok: false, message: "Cancelled." };
+  }
+  if (!sockRes.fallback) {
+    if (!sockRes.ok) {
+      return { ok: false, message: sockRes.message };
+    }
+    const formatted = spec.formatResult(sockRes.data);
+    return { ok: true, message: formatted.message, data: formatted.data };
+  }
+  const out = await ctx.runCommand("swift", ["-e", spec.fallbackSwift()]);
+  return spec.formatSwiftResult(out);
+}
+
+/**
  * Create native macOS Screen Control & Vision ActionHandlers.
- * @param {{ fetchFn?: typeof fetch }} [options]
+ * @param {{
+ *   fetchFn?: typeof fetch,
+ *   vision?: { analyze: (params: { pngPath: string, prompt: string, json?: boolean }) => Promise<{ text: string, provider: string }> },
+ *   inputClient?: import("./input-socket-client.mjs").InputSocketClient
+ * }} [options]
  * @returns {readonly import("../core/types.mjs").ActionHandler[]}
  */
 export function createScreenActions(options = {}) {
   const fetchFn = options.fetchFn ?? fetch;
-  const vision = new HybridVisionProvider({ fetchFn });
+  const vision = options.vision ?? new HybridVisionProvider({ fetchFn });
+  const inputClient = options.inputClient ?? defaultInputSocketClient;
 
   return [
     {
@@ -246,15 +330,54 @@ export function createScreenActions(options = {}) {
         if (!text.trim()) {
           return { ok: false, message: "Missing 'text' parameter." };
         }
-        const script = `tell application "System Events" to keystroke "${escapeAppleScript(text)}"`;
-        const out = await ctx.runCommand("osascript", ["-e", script]);
-        return fromCommand(out, `Typed "${text}".`);
+        const safeMessage = containsSensitiveSecret(text) ? "Typed sensitive text (redacted)." : `Typed "${text}".`;
+        const needsClipboard = /[^\x20-\x7E]/.test(text) || text.length > 40;
+        if (!needsClipboard) {
+          const script = `tell application "System Events" to keystroke "${escapeAppleScript(text)}"`;
+          const out = await ctx.runCommand("osascript", ["-e", script]);
+          return fromCommand(out, safeMessage);
+        }
+
+        const prevClip = await ctx.runCommand("pbpaste", []);
+        const hadPrevClip = prevClip.code === 0;
+        try {
+          const setOut = await ctx.runCommand("osascript", [
+            "-e",
+            `set the clipboard to "${escapeAppleScript(text)}"`
+          ]);
+          if (setOut.code !== 0) {
+            return fromCommand(setOut, safeMessage);
+          }
+          const pasteOut = await ctx.runCommand("osascript", [
+            "-e",
+            'tell application "System Events" to keystroke "v" using {command down}'
+          ]);
+          return fromCommand(pasteOut, safeMessage);
+        } finally {
+          if (hadPrevClip) {
+            await ctx.runCommand("osascript", [
+              "-e",
+              `set the clipboard to "${escapeAppleScript(prevClip.stdout)}"`
+            ]);
+          }
+        }
       }
     },
     {
       name: "press_key",
       description: "Press a key or shortcut (e.g. enter, escape, cmd+c, cmd+v, cmd+space).",
-      riskLevel: "safe",
+      riskLevel: "moderate",
+      /** @param {Record<string, unknown>} params */
+      getRiskLevel(params) {
+        const key = typeof params["key"] === "string" ? params["key"].trim().toLowerCase() : "";
+        if (HARMLESS_KEYS.has(key)) {
+          return "safe";
+        }
+        if (key === "space" && params["context"] === "media") {
+          return "safe";
+        }
+        return "moderate";
+      },
       async execute(params, ctx) {
         const key = typeof params["key"] === "string" ? params["key"].trim() : "";
         const script = buildKeyScript(key);
@@ -270,7 +393,7 @@ export function createScreenActions(options = {}) {
       description: "Click the mouse at screen coordinates (x, y).",
       riskLevel: "moderate",
       async execute(params, ctx) {
-        const resolved = await resolveDisplayPoint(params, ctx.runCommand);
+        const resolved = await resolveDisplayPoint(params, ctx.runCommand, {}, inputClient);
         if (!resolved.ok) {
           return resolved;
         }
@@ -278,18 +401,21 @@ export function createScreenActions(options = {}) {
         const downType = button === "right" ? ".rightMouseDown" : ".leftMouseDown";
         const upType = button === "right" ? ".rightMouseUp" : ".leftMouseUp";
         const mouseBtn = button === "right" ? ".right" : ".left";
+        const meta = { x: resolved.x, y: resolved.y, displayIndex: resolved.displayIndex };
 
-        const swiftCode = buildTaggedCGEventScript([
-          `let pt = CGPoint(x: ${resolved.x}, y: ${resolved.y})`,
-          `postTagged(CGEvent(mouseEventSource: nil, mouseType: ${downType}, mouseCursorPosition: pt, mouseButton: ${mouseBtn}))`,
-          `postTagged(CGEvent(mouseEventSource: nil, mouseType: ${upType}, mouseCursorPosition: pt, mouseButton: ${mouseBtn}))`
-        ]);
-
-        const out = await ctx.runCommand("swift", ["-e", swiftCode]);
-        return fromCommand(out, `Clicked ${button} at (${resolved.x}, ${resolved.y}).`, {
-          x: resolved.x,
-          y: resolved.y,
-          displayIndex: resolved.displayIndex
+        return runSocketOrSwift(inputClient, ctx, {
+          cmd: "click",
+          params: { x: resolved.x, y: resolved.y, button },
+          fallbackSwift: () =>
+            buildTaggedCGEventScript([
+              `let pt = CGPoint(x: ${resolved.x}, y: ${resolved.y})`,
+              "postTagged(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left))",
+              "Thread.sleep(forTimeInterval: 0.03)",
+              `postTagged(CGEvent(mouseEventSource: nil, mouseType: ${downType}, mouseCursorPosition: pt, mouseButton: ${mouseBtn}))`,
+              `postTagged(CGEvent(mouseEventSource: nil, mouseType: ${upType}, mouseCursorPosition: pt, mouseButton: ${mouseBtn}))`
+            ]),
+          formatResult: () => ({ message: `Clicked ${button} at (${resolved.x}, ${resolved.y}).`, data: meta }),
+          formatSwiftResult: (out) => fromCommand(out, `Clicked ${button} at (${resolved.x}, ${resolved.y}).`, meta)
         });
       }
     },
@@ -314,12 +440,16 @@ export function createScreenActions(options = {}) {
           return { ok: false, message: "Direction must be up, down, left, or right." };
         }
 
-        const swiftCode = buildTaggedCGEventScript([
-          `postTagged(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: ${pair[0]}, wheel2: ${pair[1]}, wheel3: 0))`
-        ]);
-
-        const out = await ctx.runCommand("swift", ["-e", swiftCode]);
-        return fromCommand(out, `Scrolled ${dir}.`);
+        return runSocketOrSwift(inputClient, ctx, {
+          cmd: "scroll",
+          params: { wheel1: pair[0], wheel2: pair[1], direction: dir },
+          fallbackSwift: () =>
+            buildTaggedCGEventScript([
+              `postTagged(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: ${pair[0]}, wheel2: ${pair[1]}, wheel3: 0))`
+            ]),
+          formatResult: () => ({ message: `Scrolled ${dir}.` }),
+          formatSwiftResult: (out) => fromCommand(out, `Scrolled ${dir}.`)
+        });
       }
     },
     {
@@ -346,33 +476,25 @@ export function createScreenActions(options = {}) {
 
         try {
           const cap = await ctx.runCommand("screencapture", ["-x", pngPath]);
-          if (cap.code !== 0) {
-            return { ok: false, message: cap.stderr || "Screen capture failed." };
+          if (cap.code !== 0 || !existsSync(pngPath)) {
+            return { ok: false, message: cap.stderr || "Screen capture failed; screen was not seen." };
           }
 
-          if (existsSync(pngPath)) {
-            try {
-              const { text, provider } = await vision.analyze({
-                pngPath,
-                prompt: `${question} Answer concisely in 1-2 sentences.`
-              });
-              if (text) {
-                return { ok: true, message: text, data: { provider } };
-              }
-            } catch {
-              // Fall back to frontmost application metadata when no vision provider is available.
+          try {
+            const { text, provider } = await vision.analyze({
+              pngPath,
+              prompt: `${question} Answer concisely in 1-2 sentences.`
+            });
+            if (text && text.trim()) {
+              return { ok: true, message: text, data: { provider } };
             }
+            return { ok: false, message: "Vision provider returned empty text; screen was not seen." };
+          } catch (err) {
+            return {
+              ok: false,
+              message: err instanceof Error ? `Screen was not seen: ${err.message}` : "Vision provider failed; screen was not seen."
+            };
           }
-
-          const winOut = await ctx.runCommand("osascript", [
-            "-e",
-            'tell application "System Events" to get name of first application process whose frontmost is true'
-          ]);
-          const appName = winOut.code === 0 && winOut.stdout ? winOut.stdout : "your screen";
-          return {
-            ok: true,
-            message: `Currently focused on ${appName}. Add GEMINI_API_KEY or an Ollama vision model for full visual screen reading.`
-          };
         } finally {
           if (existsSync(pngPath)) {
             rmSync(pngPath, { force: true });
@@ -385,19 +507,21 @@ export function createScreenActions(options = {}) {
       description: "Move the macOS mouse pointer smoothly to (x, y).",
       riskLevel: "safe",
       async execute(params, ctx) {
-        const resolved = await resolveDisplayPoint(params, ctx.runCommand);
+        const resolved = await resolveDisplayPoint(params, ctx.runCommand, {}, inputClient);
         if (!resolved.ok) {
           return resolved;
         }
-        const swiftCode = buildTaggedCGEventScript([
-          `let pt = CGPoint(x: ${resolved.x}, y: ${resolved.y})`,
-          "postTagged(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left))"
-        ]);
-        const out = await ctx.runCommand("swift", ["-e", swiftCode]);
-        return fromCommand(out, `Moved pointer to (${resolved.x}, ${resolved.y}).`, {
-          x: resolved.x,
-          y: resolved.y,
-          displayIndex: resolved.displayIndex
+        const meta = { x: resolved.x, y: resolved.y, displayIndex: resolved.displayIndex };
+        return runSocketOrSwift(inputClient, ctx, {
+          cmd: "move",
+          params: { x: resolved.x, y: resolved.y },
+          fallbackSwift: () =>
+            buildTaggedCGEventScript([
+              `let pt = CGPoint(x: ${resolved.x}, y: ${resolved.y})`,
+              "postTagged(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left))"
+            ]),
+          formatResult: () => ({ message: `Moved pointer to (${resolved.x}, ${resolved.y}).`, data: meta }),
+          formatSwiftResult: (out) => fromCommand(out, `Moved pointer to (${resolved.x}, ${resolved.y}).`, meta)
         });
       }
     },
@@ -422,26 +546,28 @@ export function createScreenActions(options = {}) {
       description: "Double click at screen coordinates (x, y).",
       riskLevel: "moderate",
       async execute(params, ctx) {
-        const resolved = await resolveDisplayPoint(params, ctx.runCommand);
+        const resolved = await resolveDisplayPoint(params, ctx.runCommand, {}, inputClient);
         if (!resolved.ok) {
           return resolved;
         }
-        const swiftCode = buildTaggedCGEventScript([
-          `let pt = CGPoint(x: ${resolved.x}, y: ${resolved.y})`,
-          "for clickCount in 1...2 {",
-          "  let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left)",
-          "  down?.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))",
-          "  postTagged(down)",
-          "  let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)",
-          "  up?.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))",
-          "  postTagged(up)",
-          "}"
-        ]);
-        const out = await ctx.runCommand("swift", ["-e", swiftCode]);
-        return fromCommand(out, `Double-clicked at (${resolved.x}, ${resolved.y}).`, {
-          x: resolved.x,
-          y: resolved.y,
-          displayIndex: resolved.displayIndex
+        const meta = { x: resolved.x, y: resolved.y, displayIndex: resolved.displayIndex };
+        return runSocketOrSwift(inputClient, ctx, {
+          cmd: "double_click",
+          params: { x: resolved.x, y: resolved.y },
+          fallbackSwift: () =>
+            buildTaggedCGEventScript([
+              `let pt = CGPoint(x: ${resolved.x}, y: ${resolved.y})`,
+              "for clickCount in 1...2 {",
+              "  let down = CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: pt, mouseButton: .left)",
+              "  down?.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))",
+              "  postTagged(down)",
+              "  let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: pt, mouseButton: .left)",
+              "  up?.setIntegerValueField(.mouseEventClickState, value: Int64(clickCount))",
+              "  postTagged(up)",
+              "}"
+            ]),
+          formatResult: () => ({ message: `Double-clicked at (${resolved.x}, ${resolved.y}).`, data: meta }),
+          formatSwiftResult: (out) => fromCommand(out, `Double-clicked at (${resolved.x}, ${resolved.y}).`, meta)
         });
       }
     },
@@ -450,23 +576,35 @@ export function createScreenActions(options = {}) {
       description: "Drag from (startX, startY) and drop at (endX, endY).",
       riskLevel: "moderate",
       async execute(params, ctx) {
-        const start = await resolveDisplayPoint(params, ctx.runCommand, { xKey: "startX", yKey: "startY" });
+        const start = await resolveDisplayPoint(params, ctx.runCommand, { xKey: "startX", yKey: "startY" }, inputClient);
         if (!start.ok) {
           return start;
         }
-        const end = await resolveDisplayPoint(params, ctx.runCommand, { xKey: "endX", yKey: "endY" });
+        const end = await resolveDisplayPoint(params, ctx.runCommand, { xKey: "endX", yKey: "endY" }, inputClient);
         if (!end.ok) {
           return end;
         }
-        const swiftCode = buildTaggedCGEventScript([
-          `let p1 = CGPoint(x: ${start.x}, y: ${start.y})`,
-          `let p2 = CGPoint(x: ${end.x}, y: ${end.y})`,
-          "postTagged(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left))",
-          "postTagged(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: p2, mouseButton: .left))",
-          "postTagged(CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left))"
-        ]);
-        const out = await ctx.runCommand("swift", ["-e", swiftCode]);
-        return fromCommand(out, `Dragged from (${start.x}, ${start.y}) to (${end.x}, ${end.y}).`);
+        return runSocketOrSwift(inputClient, ctx, {
+          cmd: "drag",
+          params: { startX: start.x, startY: start.y, endX: end.x, endY: end.y, steps: 9, delayMs: 15 },
+          fallbackSwift: () =>
+            buildTaggedCGEventScript([
+              `let p1 = CGPoint(x: ${start.x}, y: ${start.y})`,
+              `let p2 = CGPoint(x: ${end.x}, y: ${end.y})`,
+              "postTagged(CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: p1, mouseButton: .left))",
+              "postTagged(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown, mouseCursorPosition: p1, mouseButton: .left))",
+              "for step in 1...9 {",
+              "  let t = Double(step) / 10.0",
+              "  let mid = CGPoint(x: p1.x + (p2.x - p1.x) * t, y: p1.y + (p2.y - p1.y) * t)",
+              "  postTagged(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: mid, mouseButton: .left))",
+              "  Thread.sleep(forTimeInterval: 0.015)",
+              "}",
+              "postTagged(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDragged, mouseCursorPosition: p2, mouseButton: .left))",
+              "postTagged(CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: p2, mouseButton: .left))"
+            ]),
+          formatResult: () => ({ message: `Dragged from (${start.x}, ${start.y}) to (${end.x}, ${end.y}).` }),
+          formatSwiftResult: (out) => fromCommand(out, `Dragged from (${start.x}, ${start.y}) to (${end.x}, ${end.y}).`)
+        });
       }
     },
     {
@@ -474,11 +612,14 @@ export function createScreenActions(options = {}) {
       description: "Move pointer to (x, y) and scroll in a direction.",
       riskLevel: "safe",
       async execute(params, ctx) {
-        const resolved = await resolveDisplayPoint(params, ctx.runCommand);
+        const resolved = await resolveDisplayPoint(params, ctx.runCommand, {}, inputClient);
         if (!resolved.ok) {
           return resolved;
         }
-        await ctx.executeIntent({ action: "move_pointer", params: { x: resolved.x, y: resolved.y } });
+        const moved = await ctx.executeIntent({ action: "move_pointer", params: { x: resolved.x, y: resolved.y } });
+        if (!moved.ok) {
+          return moved;
+        }
         return ctx.executeIntent({
           action: "scroll_screen",
           params: { direction: params["direction"] ?? "down", amount: params["amount"] ?? 5 }
@@ -490,14 +631,24 @@ export function createScreenActions(options = {}) {
       description: "Get the current macOS cursor coordinates (x, y).",
       riskLevel: "safe",
       async execute(_params, ctx) {
-        const swiftCode = [
-          "import CoreGraphics",
-          "if let loc = CGEvent(source: nil)?.location {",
-          '  print("\\(Int(loc.x)),\\(Int(loc.y))")',
-          "}"
-        ].join("\n");
-        const out = await ctx.runCommand("swift", ["-e", swiftCode]);
-        return fromCommand(out, `Mouse position: ${out.stdout.trim()}`, { position: out.stdout.trim() });
+        return runSocketOrSwift(inputClient, ctx, {
+          cmd: "mouse_position",
+          params: {},
+          fallbackSwift: () =>
+            [
+              "import CoreGraphics",
+              "if let loc = CGEvent(source: nil)?.location {",
+              '  print("\\(Int(loc.x)),\\(Int(loc.y))")',
+              "}"
+            ].join("\n"),
+          formatResult: (data) => {
+            const d = /** @type {{ x?: number, y?: number } | undefined} */ (data);
+            const pos = `${Math.round(Number(d?.x ?? 0))},${Math.round(Number(d?.y ?? 0))}`;
+            return { message: `Mouse position: ${pos}`, data: { position: pos } };
+          },
+          formatSwiftResult: (out) =>
+            fromCommand(out, `Mouse position: ${out.stdout.trim()}`, { position: out.stdout.trim() })
+        });
       }
     },
     {
@@ -505,14 +656,25 @@ export function createScreenActions(options = {}) {
       description: "Capture display dimensions and Retina scale metadata.",
       riskLevel: "safe",
       async execute(_params, ctx) {
-        const swiftCode = [
-          "import AppKit",
-          "if let scr = NSScreen.main {",
-          '  print("\\(Int(scr.frame.width))x\\(Int(scr.frame.height))@\\(scr.backingScaleFactor)x")',
-          "}"
-        ].join("\n");
-        const out = await ctx.runCommand("swift", ["-e", swiftCode]);
-        return fromCommand(out, `Display: ${out.stdout.trim()}`, { display: out.stdout.trim() });
+        return runSocketOrSwift(inputClient, ctx, {
+          cmd: "display_info",
+          params: {},
+          fallbackSwift: () =>
+            [
+              "import AppKit",
+              "if let scr = NSScreen.main {",
+              '  print("\\(Int(scr.frame.width))x\\(Int(scr.frame.height))@\\(scr.backingScaleFactor)x")',
+              "}"
+            ].join("\n"),
+          formatResult: (data) => {
+            const d = /** @type {{ main?: { width?: number, height?: number, scale?: number } } | undefined} */ (data);
+            const m = d?.main;
+            const text = m ? `${m.width}x${m.height}@${m.scale}x` : "Unknown";
+            return { message: `Display: ${text}`, data: { display: text } };
+          },
+          formatSwiftResult: (out) =>
+            fromCommand(out, `Display: ${out.stdout.trim()}`, { display: out.stdout.trim() })
+        });
       }
     },
     {
@@ -540,13 +702,36 @@ export function createScreenActions(options = {}) {
           if (cap.code !== 0 || !existsSync(pngPath)) {
             return { ok: false, message: cap.stderr || "Screen capture failed." };
           }
+          const displays = await new SkydiveScreenContext({ runCommand: ctx.runCommand, inputClient }).getDisplays();
+          const primary = displays[0];
+          const logicalWidth = primary?.width ?? 1440;
+          const logicalHeight = primary?.height ?? 900;
+          let pixelScale = primary?.scale ?? 1;
+          if (pixelScale > 1 && primary) {
+            const downscale = await ctx.runCommand("sips", [
+              "-z",
+              String(logicalHeight),
+              String(logicalWidth),
+              pngPath
+            ]);
+            if (downscale.code === 0) {
+              pixelScale = 1;
+            }
+          }
+
           const { text, provider } = await vision.analyze({
             pngPath,
             json: true,
-            prompt: `Locate the UI element "${description}". Return JSON: {"found": true, "x": <number>, "y": <number>} or {"found": false}.`
+            prompt: `Locate the UI element "${description}" in this ${logicalWidth}x${logicalHeight} screen. Return JSON: {"found": true, "x": <number>, "y": <number>} or {"found": false}.`
           });
-          const parsed = JSON.parse(text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, ""));
-          const coords = parsed.found ? validateCoords(parsed.x, parsed.y) : null;
+          /** @type {Record<string, unknown>} */
+          let parsed;
+          try {
+            parsed = JSON.parse(text.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, ""));
+          } catch {
+            return { ok: false, message: `Vision model returned invalid JSON while locating '${description}'.` };
+          }
+          const coords = parsed["found"] ? normalizeVisionCoords(parsed, { logicalWidth, logicalHeight, pixelScale }) : null;
           if (!coords) {
             return { ok: false, message: `Could not locate '${description}' on screen.` };
           }

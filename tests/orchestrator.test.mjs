@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { ActionRegistry } from "../src/core/action-registry.mjs";
 import { SafetyGuard } from "../src/core/safety-guard.mjs";
 import { Orchestrator } from "../src/orchestration/orchestrator.mjs";
+import { ExecutionLoop } from "../src/orchestration/execution-loop.mjs";
 
 function createTestRegistry() {
   const registry = new ActionRegistry();
@@ -138,5 +139,22 @@ describe("Phase 2 — Orchestrator", () => {
     const out = await orchestrator.run("open BrokenApp repeatedly");
     assert.equal(out.stepsExecuted, 2);
     assert.equal(out.results.some((r) => /repeated failure/i.test(r.message)), true);
+  });
+
+  it("stops ExecutionLoop.run on first failure when no replanFn is provided", async () => {
+    const registry = createTestRegistry();
+    const loop = new ExecutionLoop({
+      registry,
+      safetyGuard: new SafetyGuard(async () => true),
+      runCommand: async () => ({ code: 0, stdout: "", stderr: "" })
+    });
+
+    const out = await loop.run([
+      { action: "open_app", params: { app: "BrokenApp" } },
+      { action: "open_url", params: { url: "https://example.com" } }
+    ]);
+    assert.equal(out.stepsExecuted, 1);
+    assert.equal(out.results.length, 1);
+    assert.equal(out.results[0]?.ok, false);
   });
 });
