@@ -9,7 +9,6 @@ import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HybridVisionProvider } from "../vision/vision-provider.mjs";
-import { defaultInputSocketClient } from "../actions/input-socket-client.mjs";
 
 export const DEFAULT_SKYDIVE_FRAME_PATH = join(tmpdir(), "wednesday-skydive-frame.png");
 
@@ -20,7 +19,7 @@ export const DEFAULT_SKYDIVE_FRAME_PATH = join(tmpdir(), "wednesday-skydive-fram
 export class SkydiveScreenContext {
   /** @type {import("../core/types.mjs").CommandRunner} */
   #runCommand;
-  /** @type {import("../actions/input-socket-client.mjs").InputSocketClient} */
+  /** @type {import("../actions/input-socket-client.mjs").InputSocketClient | null} */
   #inputClient;
   /** @type {HybridVisionProvider} */
   #vision;
@@ -38,7 +37,7 @@ export class SkydiveScreenContext {
   /**
    * @param {{
    *   runCommand: import("../core/types.mjs").CommandRunner,
-   *   inputClient?: import("../actions/input-socket-client.mjs").InputSocketClient,
+   *   inputClient?: import("../actions/input-socket-client.mjs").InputSocketClient | null,
    *   vision?: HybridVisionProvider,
    *   fetchFn?: typeof fetch,
    *   liveFramePath?: string
@@ -46,7 +45,7 @@ export class SkydiveScreenContext {
    */
   constructor({
     runCommand,
-    inputClient = defaultInputSocketClient,
+    inputClient = null,
     vision,
     fetchFn,
     liveFramePath = DEFAULT_SKYDIVE_FRAME_PATH
@@ -84,31 +83,50 @@ export class SkydiveScreenContext {
    */
   async getDisplays() {
     try {
-      const sockRes = await this.#inputClient.request("display_info", {});
-      if (!sockRes.fallback) {
-        const data = /** @type {{ displays?: readonly { index: number, x?: number, y?: number, width: number, height: number, scale: number }[] } | undefined} */ (
-          sockRes.data
-        );
-        if (sockRes.ok && Array.isArray(data?.displays)) {
-          return data.displays.map((d, idx) => ({
-            index: typeof d.index === "number" ? d.index : idx,
-            x: typeof d.x === "number" ? d.x : 0,
-            y: typeof d.y === "number" ? d.y : 0,
-            width: Number(d.width),
-            height: Number(d.height),
-            scale: Number(d.scale || 1)
-          }));
+      if (this.#inputClient) {
+        const sockRes = await this.#inputClient.request("display_info", {});
+        if (!sockRes.fallback) {
+          const data = /** @type {{ displays?: readonly { index: number, x?: number, y?: number, width: number, height: number, scale: number }[] } | undefined} */ (
+            sockRes.data
+          );
+          if (sockRes.ok && Array.isArray(data?.displays)) {
+            return data.displays.map((d, idx) => ({
+              index: typeof d.index === "number" ? d.index : idx,
+              x: typeof d.x === "number" ? d.x : 0,
+              y: typeof d.y === "number" ? d.y : 0,
+              width: Number(d.width),
+              height: Number(d.height),
+              scale: Number(d.scale || 1)
+            }));
+          }
+          return [];
         }
-        return [];
       }
 
       const swiftCode = [
-        "import AppKit",
         "import CoreGraphics",
-        "for (idx, scr) in NSScreen.screens.enumerated() {",
-        '  let id = (scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID) ?? CGMainDisplayID()',
-        "  let b = CGDisplayBounds(id)",
-        '  print("\\(idx):\\(Int(b.origin.x)),\\(Int(b.origin.y)),\\(Int(b.size.width))x\\(Int(b.size.height))@\\(scr.backingScaleFactor)")',
+        "let countPtr = UnsafeMutablePointer<UInt32>.allocate(capacity: 1)",
+        "countPtr.initialize(to: 0)",
+        "defer { countPtr.deallocate() }",
+        "if CGGetActiveDisplayList(0, nil, countPtr) == .success, countPtr.pointee > 0 {",
+        "  let cap = Int(countPtr.pointee)",
+        "  let idsPtr = UnsafeMutablePointer<CGDirectDisplayID>.allocate(capacity: cap)",
+        "  idsPtr.initialize(repeating: 0, count: cap)",
+        "  defer { idsPtr.deallocate() }",
+        "  let actualPtr = UnsafeMutablePointer<UInt32>.allocate(capacity: 1)",
+        "  actualPtr.initialize(to: 0)",
+        "  defer { actualPtr.deallocate() }",
+        "  if CGGetActiveDisplayList(countPtr.pointee, idsPtr, actualPtr) == .success {",
+        "    let active = Array(UnsafeBufferPointer(start: idsPtr, count: Int(actualPtr.pointee)))",
+        "    let mainId = CGMainDisplayID()",
+        "    let ordered = active.contains(mainId) ? [mainId] + active.filter { $0 != mainId } : active",
+        "    for (idx, id) in ordered.enumerated() {",
+        "      let b = CGDisplayBounds(id)",
+        "      let rawScale = CGDisplayCopyDisplayMode(id).flatMap { b.width > 0 ? Double($0.pixelWidth) / Double(b.width) : nil }",
+        "      let scale = (rawScale != nil && rawScale!.isFinite && rawScale! > 0) ? rawScale! : 1.0",
+        '      print("\\(idx):\\(Int(b.origin.x)),\\(Int(b.origin.y)),\\(Int(b.size.width))x\\(Int(b.size.height))@\\(scale)")',
+        "    }",
+        "  }",
         "}"
       ].join("\n");
       const out = await this.#runCommand("swift", ["-e", swiftCode]);

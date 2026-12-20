@@ -94,6 +94,10 @@ export class SkydiveSession {
   #onEvent;
   /** @type {() => void} */
   #onStopSpeech;
+  /** @type {import("../actions/input-socket-client.mjs").InputSocketClient | null} */
+  #inputClient;
+  /** @type {() => void} */
+  #unsubInputEvents;
   /** @type {SkydiveState} */
   #state = "idle";
   /** @type {boolean} */
@@ -124,7 +128,8 @@ export class SkydiveSession {
    *   onEvent?: (event: Record<string, unknown>) => void,
    *   onStopSpeech?: () => void,
    *   maxSteps?: number,
-   *   now?: () => number
+   *   now?: () => number,
+   *   inputClient?: import("../actions/input-socket-client.mjs").InputSocketClient | null
    * }} deps
    */
   constructor({
@@ -137,7 +142,8 @@ export class SkydiveSession {
     onEvent = () => {},
     onStopSpeech = () => {},
     maxSteps = DEFAULT_MAX_STEPS,
-    now = () => Date.now()
+    now = () => Date.now(),
+    inputClient = null
   }) {
     this.#planner = new TaskPlanner({ brain, registry });
     this.#executionLoop = new ExecutionLoop({ registry, safetyGuard, runCommand, maxSteps });
@@ -149,6 +155,14 @@ export class SkydiveSession {
     this.#onStopSpeech = onStopSpeech;
     this.#maxSteps = maxSteps;
     this.#now = now;
+    this.#inputClient = inputClient;
+    this.#unsubInputEvents = this.#inputClient
+      ? this.#inputClient.onEvent((ev) => {
+          if (ev.event === "paused") {
+            this.onManualTakeover();
+          }
+        })
+      : () => {};
   }
 
   /**
@@ -200,6 +214,7 @@ export class SkydiveSession {
     this.#screenAssistActive = false;
     this.#clearPreliminary();
     this.#inFlightPreliminaryKey = null;
+    void this.#inputClient?.setSessionState("active");
     this.#emit({
       state: "listening",
       text: "Lucky active — speak or type anytime.",
@@ -221,6 +236,7 @@ export class SkydiveSession {
     this.#paused = false;
     this.#clearPreliminary();
     this.#inFlightPreliminaryKey = null;
+    void this.#inputClient?.setSessionState("stopped");
     this.#emit({ state: "idle", text: "", screenActive: false, agentControlling: false });
   }
 
@@ -233,6 +249,7 @@ export class SkydiveSession {
     this.#clearPreliminary();
     this.#inFlightPreliminaryKey = null;
     this.#paused = true;
+    void this.#inputClient?.setSessionState("paused");
     this.#emit({ state: "paused", text: reason, agentControlling: false });
   }
 
@@ -244,6 +261,7 @@ export class SkydiveSession {
       return;
     }
     this.#paused = false;
+    void this.#inputClient?.setSessionState("active");
     this.#emit({ state: "listening", text: "Resumed — listening...", agentControlling: false });
   }
 
@@ -270,6 +288,7 @@ export class SkydiveSession {
     this.#clearPreliminary();
     this.#inFlightPreliminaryKey = null;
     this.#paused = false;
+    void this.#inputClient?.cancelAll();
     this.#emit({ state: "interrupted", text: reason, agentControlling: false });
     this.#emit({ state: "listening", text: "Listening...", agentControlling: false });
   }

@@ -1,13 +1,20 @@
+import ApplicationServices
 import AVFoundation
 import Carbon
 import Cocoa
 import CoreMedia
 import CoreVideo
+import Darwin
 import Foundation
 import QuartzCore
 import ScreenCaptureKit
+import Security
 import Speech
+import Synchronization
 import WebKit
+
+@_silgen_name("flock")
+private func posixFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
 private struct OrbStatePayload: Decodable {
   let state: String
@@ -1582,7 +1589,1580 @@ final class WarmTtsClient {
   }
 }
 
+enum SocketServerStartResult: Equatable {
+  case started
+  case lockHeld
+  case failed(String)
+}
+
+protocol InputEventPoster: AnyObject {
+  func isAccessibilityTrusted() -> Bool
+  func mousePosition() -> (x: Double, y: Double)?
+  func mainDisplayId() -> UInt32
+  func activeDisplays() -> [[String: Any]]
+  func postMove(x: Int, y: Int) -> Bool
+  func postMouseDown(x: Int, y: Int, button: String, clickState: Int64) -> Bool
+  func postMouseUp(x: Int, y: Int, button: String, clickState: Int64) -> Bool
+  func postDragStep(x: Int, y: Int) -> Bool
+  func postScroll(wheel1: Int32, wheel2: Int32) -> Bool
+}
+
+final class CGEventInputPoster: InputEventPoster {
+  private let eventSource: CGEventSource?
+
+  init() {
+    let src = CGEventSource(stateID: .hidSystemState)
+    src?.userData = 0x5745444E
+    self.eventSource = src
+  }
+
+  func isAccessibilityTrusted() -> Bool {
+    AXIsProcessTrusted()
+  }
+
+  func mousePosition() -> (x: Double, y: Double)? {
+    guard let loc = CGEvent(source: nil)?.location else { return nil }
+    return (Double(loc.x), Double(loc.y))
+  }
+
+  func mainDisplayId() -> UInt32 {
+    CGMainDisplayID()
+  }
+
+  func activeDisplays() -> [[String: Any]] {
+    var count: UInt32 = 0
+    guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+    var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+    var actualCount: UInt32 = 0
+    guard CGGetActiveDisplayList(count, &ids, &actualCount) == .success else { return [] }
+    let active = Array(ids.prefix(Int(actualCount)))
+    let mainId = CGMainDisplayID()
+    let ordered = active.contains(mainId) ? [mainId] + active.filter { $0 != mainId } : active
+    var out: [[String: Any]] = []
+    for (idx, id) in ordered.enumerated() {
+      let b = CGDisplayBounds(id)
+      var scale = 1.0
+      if let mode = CGDisplayCopyDisplayMode(id), b.width > 0 {
+        let ratio = Double(mode.pixelWidth) / Double(b.width)
+        if ratio.isFinite && ratio > 0 {
+          scale = ratio
+        }
+      }
+      out.append([
+        "index": idx,
+        "displayId": Int(id),
+        "isMain": id == mainId,
+        "x": Int(b.origin.x),
+        "y": Int(b.origin.y),
+        "width": Int(b.size.width),
+        "height": Int(b.size.height),
+        "scale": scale
+      ])
+    }
+    return out
+  }
+
+  func postMove(x: Int, y: Int) -> Bool {
+    let pt = CGPoint(x: x, y: y)
+    guard let ev = CGEvent(mouseEventSource: eventSource, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) else {
+      return false
+    }
+    ev.setIntegerValueField(.eventSourceUserData, value: 0x5745444E)
+    ev.post(tap: .cghidEventTap)
+    return true
+  }
+
+  func postMouseDown(x: Int, y: Int, button: String, clickState: Int64) -> Bool {
+    let pt = CGPoint(x: x, y: y)
+    let isRight = button == "right"
+    let type: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
+    let btn: CGMouseButton = isRight ? .right : .left
+    guard let ev = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: pt, mouseButton: btn) else {
+      return false
+    }
+    if clickState > 0 {
+      ev.setIntegerValueField(.mouseEventClickState, value: clickState)
+    }
+    ev.setIntegerValueField(.eventSourceUserData, value: 0x5745444E)
+    ev.post(tap: .cghidEventTap)
+    return true
+  }
+
+  func postMouseUp(x: Int, y: Int, button: String, clickState: Int64) -> Bool {
+    let pt = CGPoint(x: x, y: y)
+    let isRight = button == "right"
+    let type: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
+    let btn: CGMouseButton = isRight ? .right : .left
+    guard let ev = CGEvent(mouseEventSource: eventSource, mouseType: type, mouseCursorPosition: pt, mouseButton: btn) else {
+      return false
+    }
+    if clickState > 0 {
+      ev.setIntegerValueField(.mouseEventClickState, value: clickState)
+    }
+    ev.setIntegerValueField(.eventSourceUserData, value: 0x5745444E)
+    ev.post(tap: .cghidEventTap)
+    return true
+  }
+
+  func postDragStep(x: Int, y: Int) -> Bool {
+    let pt = CGPoint(x: x, y: y)
+    guard let ev = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseDragged, mouseCursorPosition: pt, mouseButton: .left) else {
+      return false
+    }
+    ev.setIntegerValueField(.eventSourceUserData, value: 0x5745444E)
+    ev.post(tap: .cghidEventTap)
+    return true
+  }
+
+  func postScroll(wheel1: Int32, wheel2: Int32) -> Bool {
+    guard let ev = CGEvent(scrollWheelEvent2Source: eventSource, units: .line, wheelCount: 2, wheel1: wheel1, wheel2: wheel2, wheel3: 0) else {
+      return false
+    }
+    ev.setIntegerValueField(.eventSourceUserData, value: 0x5745444E)
+    ev.post(tap: .cghidEventTap)
+    return true
+  }
+}
+
+private final class InputSocketConnection {
+  let fd: Int32
+  let connectionId: Int64
+  let readQueue: DispatchQueue
+  var readSource: DispatchSourceRead?
+  var helloTimer: DispatchSourceTimer?
+  private let lock = NSLock()
+  private let closeInitiated = Atomic<Bool>(false)
+  private let writeLock = NSLock()
+  private var buffer = Data()
+  private var _isAuthenticated = false
+  private var _sessionState = "stopped"
+  private var _stateSeq: Int64 = -1
+  private var _cancelWatermarkId: Int64 = 0
+  private var _queuedCount = 0
+  private var _isClosed = false
+  private var _fdClosed = false
+
+  init(fd: Int32, connectionId: Int64 = 0) {
+    self.fd = fd
+    self.connectionId = connectionId
+    self.readQueue = DispatchQueue(label: "com.wednesday.input-socket.client.\(fd)")
+  }
+
+  var isAuthenticated: Bool {
+    lock.lock(); defer { lock.unlock() }
+    return _isAuthenticated
+  }
+
+  var sessionState: String {
+    lock.lock(); defer { lock.unlock() }
+    return _sessionState
+  }
+
+  var isClosed: Bool {
+    lock.lock(); defer { lock.unlock() }
+    return _isClosed
+  }
+
+  var queuedCount: Int {
+    lock.lock(); defer { lock.unlock() }
+    return _queuedCount
+  }
+
+  func closeSafely() -> Bool {
+    let (exchanged, _) = closeInitiated.compareExchange(
+      expected: false,
+      desired: true,
+      ordering: .acquiringAndReleasing
+    )
+    guard exchanged else {
+      return false
+    }
+
+    // Unblock any blocked writer BEFORE acquiring writeLock.
+    _ = Darwin.shutdown(fd, SHUT_RDWR)
+
+    writeLock.lock()
+    lock.lock()
+    _isClosed = true
+    lock.unlock()
+    if !_fdClosed {
+      _fdClosed = true
+      Darwin.close(fd)
+    }
+    writeLock.unlock()
+    return true
+  }
+
+  func authenticate() {
+    lock.lock(); defer { lock.unlock() }
+    _isAuthenticated = true
+    _sessionState = "stopped"
+    _stateSeq = 0
+    _cancelWatermarkId = 0
+  }
+
+  func updateState(_ newState: String, seq: Int64) -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    guard seq > _stateSeq else { return false }
+    _stateSeq = seq
+    _sessionState = newState
+    return true
+  }
+
+  func advanceCancelWatermark(_ id: Int64) {
+    lock.lock(); defer { lock.unlock() }
+    if id > _cancelWatermarkId {
+      _cancelWatermarkId = id
+    }
+  }
+
+  func isCancelled(_ id: Int64) -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    return _isClosed || id < _cancelWatermarkId
+  }
+
+  func adjustQueued(_ delta: Int) {
+    lock.lock(); defer { lock.unlock() }
+    _queuedCount = max(0, _queuedCount + delta)
+  }
+
+  func appendAndExtractLines(_ chunk: Data, maxLineBytes: Int) -> (lines: [Data], oversized: Bool) {
+    lock.lock()
+    defer { lock.unlock() }
+    buffer.append(chunk)
+    if buffer.count > maxLineBytes && buffer.firstIndex(of: 0x0A) == nil {
+      buffer.removeAll()
+      return ([], true)
+    }
+    var extracted: [Data] = []
+    while let nl = buffer.firstIndex(of: 0x0A) {
+      let lineData = buffer.subdata(in: 0..<nl)
+      buffer.removeSubrange(0...nl)
+      if lineData.count > maxLineBytes {
+        buffer.removeAll()
+        return (extracted, true)
+      }
+      if !lineData.isEmpty {
+        extracted.append(lineData)
+      }
+    }
+    return (extracted, false)
+  }
+
+  func writeJson(_ obj: [String: Any], timeoutMs: Int32 = 250) -> Bool {
+    guard var data = try? JSONSerialization.data(withJSONObject: obj) else {
+      return false
+    }
+    data.append(0x0A)
+
+    writeLock.lock()
+    defer { writeLock.unlock() }
+    guard !isClosed && !_fdClosed else {
+      return false
+    }
+
+    let deadlineMs = Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000) + Int64(timeoutMs)
+    return data.withUnsafeBytes { rawBuf in
+      guard let base = rawBuf.baseAddress else { return false }
+      var offset = 0
+      let total = rawBuf.count
+      while offset < total && !isClosed && !_fdClosed {
+        let written = Darwin.write(fd, base.advanced(by: offset), total - offset)
+        if written > 0 {
+          offset += written
+          continue
+        }
+        if written < 0 && errno == EINTR {
+          continue
+        }
+        if written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
+          let nowMs = Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+          let remaining = deadlineMs - nowMs
+          if remaining <= 0 {
+            return false
+          }
+          var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+          let waitMs = Int32(min(remaining, 50))
+          let pr = Darwin.poll(&pfd, 1, waitMs)
+          if pr < 0 && errno == EINTR {
+            continue
+          }
+          if pr < 0 || (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+            return false
+          }
+          if pr == 0 && Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000) >= deadlineMs {
+            return false
+          }
+          continue
+        }
+        return false
+      }
+      return offset == total
+    }
+  }
+}
+
+final class InputAutomationSocketServer {
+  static let maxConnections = 8
+  static let maxGlobalQueue = 64
+  static let maxPerConnQueue = 16
+  static let maxDragSteps = 50
+  static let maxDragDelayMs = 100
+  static let maxAbsScroll = 100
+  static let maxLineBytes = 65_536
+  static let helloTimeoutSeconds = 2.0
+
+  private let socketPath: String
+  private let tokenPath: String
+  private let lockPath: String
+  private let auditLogPath: String
+  private let auditRotatePath: String
+  private let poster: InputEventPoster
+  private let acceptQueue = DispatchQueue(label: "com.wednesday.input-socket.accept")
+  private let execQueue = DispatchQueue(label: "com.wednesday.input-socket.exec")
+  private let stateLock = NSLock()
+  private let auditLock = NSLock()
+
+  private var listenFd: Int32 = -1
+  private var lockFd: Int32 = -1
+  private var acceptSource: DispatchSourceRead?
+  private var expectedToken = ""
+  private var createdSocket = false
+  private var createdToken = false
+  private var connections: [Int32: InputSocketConnection] = [:]
+  private var nextConnectionId: Int64 = 1
+  private var globalQueuedCount = 0
+
+  private let writeTimeoutMs: Int32
+  private let maxAuditBytes: off_t
+
+  static func defaultProductionSocketPath() -> String {
+    "\(NSHomeDirectory())/Library/Application Support/Wednesday/input.sock"
+  }
+
+  init(
+    socketPath: String = InputAutomationSocketServer.defaultProductionSocketPath(),
+    poster: InputEventPoster = CGEventInputPoster(),
+    writeTimeoutMs: Int32 = 250,
+    maxAuditBytes: off_t = 512 * 1024
+  ) {
+    self.socketPath = socketPath
+    let dir = (socketPath as NSString).deletingLastPathComponent
+    self.tokenPath = (dir as NSString).appendingPathComponent("input.token")
+    self.lockPath = (dir as NSString).appendingPathComponent("input.lock")
+    self.auditLogPath = (dir as NSString).appendingPathComponent("input-audit.log")
+    self.auditRotatePath = (dir as NSString).appendingPathComponent("input-audit.log.1")
+    self.poster = poster
+    self.writeTimeoutMs = writeTimeoutMs
+    self.maxAuditBytes = maxAuditBytes
+  }
+
+  private func setCloseOnExec(_ fd: Int32) -> Bool {
+    let cur = fcntl(fd, F_GETFD, 0)
+    guard cur >= 0 else { return false }
+    return fcntl(fd, F_SETFD, cur | FD_CLOEXEC) == 0
+  }
+
+  func start() -> SocketServerStartResult {
+    let dirPath = (socketPath as NSString).deletingLastPathComponent
+    guard !socketPath.isEmpty, socketPath.utf8.count < 104 else {
+      fputs("[InputSocket] Invalid or overly long socket path\n", stderr)
+      return .failed("invalid_socket_path")
+    }
+    guard isSafeDirectoryPath(dirPath), prepareSocketDirectory(dirPath) else {
+      fputs("[InputSocket] Unsafe or unpreparable socket directory\n", stderr)
+      return .failed("unsafe_socket_directory")
+    }
+    let lockOutcome = acquireSingleInstanceLockWithRetry(timeoutSeconds: 1.0)
+    if lockOutcome == .lockHeld {
+      fputs("[InputSocket] Single-instance lock held by another Lucky process\n", stderr)
+      return .lockHeld
+    }
+    if lockOutcome != .started {
+      fputs("[InputSocket] Failed to acquire input.lock\n", stderr)
+      return lockOutcome
+    }
+    guard probeAndRemoveStaleSocketIfSafe() else {
+      releaseLockAndClean(removeSocket: false, removeToken: false)
+      fputs("[InputSocket] Existing socket could not be verified stale\n", stderr)
+      return .failed("socket_probe_failed")
+    }
+    guard let token = generateAndWriteToken() else {
+      releaseLockAndClean(removeSocket: false, removeToken: false)
+      fputs("[InputSocket] Failed to generate or write 0600 token file\n", stderr)
+      return .failed("token_generation_failed")
+    }
+    self.expectedToken = token
+    self.createdToken = true
+
+    let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0, setCloseOnExec(fd) else {
+      if fd >= 0 { Darwin.close(fd) }
+      releaseLockAndClean(removeSocket: false, removeToken: true)
+      fputs("[InputSocket] Failed to create listening socket with FD_CLOEXEC\n", stderr)
+      return .failed("socket_create_failed")
+    }
+    let flags = fcntl(fd, F_GETFL, 0)
+    if flags >= 0 {
+      _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+    }
+
+    guard var addr = makeUnixSockAddr(socketPath) else {
+      Darwin.close(fd)
+      releaseLockAndClean(removeSocket: false, removeToken: true)
+      return .failed("invalid_sockaddr")
+    }
+
+    let oldMask = Darwin.umask(0o077)
+    let bindResult = withUnsafePointer(to: &addr) { ptr in
+      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+        Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+      }
+    }
+    Darwin.umask(oldMask)
+
+    guard bindResult == 0, Darwin.chmod(socketPath, 0o600) == 0, Darwin.listen(fd, 16) == 0 else {
+      Darwin.close(fd)
+      releaseLockAndClean(removeSocket: false, removeToken: true)
+      fputs("[InputSocket] Failed to bind or listen on input socket\n", stderr)
+      return .failed("bind_listen_failed")
+    }
+
+    var st = Darwin.stat()
+    guard Darwin.lstat(socketPath, &st) == 0,
+          (st.st_mode & S_IFMT) == S_IFSOCK,
+          st.st_uid == getuid(),
+          (st.st_mode & 0o777) == 0o600 else {
+      Darwin.close(fd)
+      releaseLockAndClean(removeSocket: true, removeToken: true)
+      fputs("[InputSocket] Socket permissions or ownership check failed\n", stderr)
+      return .failed("socket_stat_failed")
+    }
+
+    self.listenFd = fd
+    self.createdSocket = true
+
+    let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+    source.setEventHandler { [weak self] in
+      self?.acceptPendingClients()
+    }
+    source.setCancelHandler { [fd] in
+      if fd >= 0 {
+        Darwin.close(fd)
+      }
+    }
+    self.acceptSource = source
+    source.resume()
+    return .started
+  }
+
+  func stop() {
+    stateLock.lock()
+    let allConns = Array(connections.values)
+    connections.removeAll()
+    globalQueuedCount = 0
+    let src = acceptSource
+    acceptSource = nil
+    let fd = listenFd
+    listenFd = -1
+    let rmSock = createdSocket
+    let rmTok = createdToken
+    createdSocket = false
+    createdToken = false
+    stateLock.unlock()
+
+    for conn in allConns {
+      closeConnection(conn)
+    }
+    if let src = src {
+      src.cancel()
+    } else if fd >= 0 {
+      Darwin.close(fd)
+    }
+    releaseLockAndClean(removeSocket: rmSock, removeToken: rmTok)
+  }
+
+  private func isSafeDirectoryPath(_ dirPath: String) -> Bool {
+    guard !dirPath.isEmpty else { return false }
+    if dirPath == "/tmp" || dirPath.hasPrefix("/tmp/") || dirPath == "/private/tmp" || dirPath.hasPrefix("/private/tmp/") {
+      return false
+    }
+    return true
+  }
+
+  private func prepareSocketDirectory(_ dirPath: String) -> Bool {
+    var st = Darwin.stat()
+    if Darwin.lstat(dirPath, &st) != 0 {
+      guard errno == ENOENT else { return false }
+      let fm = FileManager.default
+      do {
+        try fm.createDirectory(atPath: dirPath, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+      } catch {
+        return false
+      }
+    }
+    guard Darwin.lstat(dirPath, &st) == 0 else { return false }
+    guard (st.st_mode & S_IFMT) == S_IFDIR else { return false }
+    guard st.st_uid == getuid() else { return false }
+    if (st.st_mode & 0o777) != 0o700 {
+      guard Darwin.chmod(dirPath, 0o700) == 0 else { return false }
+      guard Darwin.lstat(dirPath, &st) == 0, (st.st_mode & 0o777) == 0o700 else { return false }
+    }
+    return true
+  }
+
+  private func acquireSingleInstanceLockWithRetry(timeoutSeconds: TimeInterval) -> SocketServerStartResult {
+    let fd = Darwin.open(lockPath, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard fd >= 0 else { return .failed("lock_open_failed") }
+    guard setCloseOnExec(fd) else {
+      Darwin.close(fd)
+      return .failed("lock_cloexec_failed")
+    }
+    var st = Darwin.stat()
+    guard Darwin.fstat(fd, &st) == 0,
+          (st.st_mode & S_IFMT) == S_IFREG,
+          st.st_uid == getuid() else {
+      Darwin.close(fd)
+      return .failed("lock_stat_failed")
+    }
+    let deadline = Date().addingTimeInterval(timeoutSeconds)
+    while true {
+      if posixFlock(fd, LOCK_EX | LOCK_NB) == 0 {
+        self.lockFd = fd
+        return .started
+      }
+      let err = errno
+      if err == EWOULDBLOCK || err == EAGAIN {
+        if Date() >= deadline {
+          Darwin.close(fd)
+          return .lockHeld
+        }
+        usleep(40_000)
+        continue
+      }
+      Darwin.close(fd)
+      return .failed("lock_flock_failed")
+    }
+  }
+
+  private func probeAndRemoveStaleSocketIfSafe() -> Bool {
+    var st = Darwin.stat()
+    if Darwin.lstat(socketPath, &st) != 0 {
+      return errno == ENOENT
+    }
+    guard (st.st_mode & S_IFMT) == S_IFSOCK, st.st_uid == getuid() else {
+      return false
+    }
+    let probeFd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    guard probeFd >= 0 else { return false }
+    _ = setCloseOnExec(probeFd)
+    defer { Darwin.close(probeFd) }
+    guard var addr = makeUnixSockAddr(socketPath) else { return false }
+    let connRes = withUnsafePointer(to: &addr) { ptr in
+      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+        Darwin.connect(probeFd, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+      }
+    }
+    if connRes == 0 {
+      // Live server already listening — refuse to hijack.
+      return false
+    }
+    guard errno == ECONNREFUSED else {
+      // Ambiguous failure (e.g. EACCES/EPERM) — do not assume stale.
+      return false
+    }
+    return Darwin.unlink(socketPath) == 0
+  }
+
+  private func generateAndWriteToken() -> String? {
+    var bytes = [UInt8](repeating: 0, count: 32)
+    guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+      return nil
+    }
+    let hex = bytes.map { String(format: "%02x", $0) }.joined()
+
+    var st = Darwin.stat()
+    if Darwin.lstat(tokenPath, &st) == 0 {
+      guard (st.st_mode & S_IFMT) == S_IFREG, st.st_uid == getuid() else {
+        return nil
+      }
+      guard Darwin.unlink(tokenPath) == 0 else {
+        return nil
+      }
+    } else if errno != ENOENT {
+      return nil
+    }
+
+    let tokFd = Darwin.open(tokenPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard tokFd >= 0 else { return nil }
+    defer { Darwin.close(tokFd) }
+
+    var tokStat = Darwin.stat()
+    guard Darwin.fstat(tokFd, &tokStat) == 0,
+          tokStat.st_uid == getuid(),
+          (tokStat.st_mode & 0o777) == 0o600 else {
+      return nil
+    }
+
+    let tokenData = Array(hex.utf8)
+    var written = 0
+    while written < tokenData.count {
+      let n = tokenData.withUnsafeBytes { ptr in
+        Darwin.write(tokFd, ptr.baseAddress!.advanced(by: written), tokenData.count - written)
+      }
+      if n > 0 {
+        written += n
+      } else if n < 0 && errno == EINTR {
+        continue
+      } else {
+        return nil
+      }
+    }
+    return hex
+  }
+
+  private func releaseLockAndClean(removeSocket: Bool, removeToken: Bool) {
+    if removeSocket {
+      _ = Darwin.unlink(socketPath)
+    }
+    if removeToken {
+      _ = Darwin.unlink(tokenPath)
+    }
+    if lockFd >= 0 {
+      _ = posixFlock(lockFd, LOCK_UN)
+      Darwin.close(lockFd)
+      lockFd = -1
+    }
+  }
+
+  private func makeUnixSockAddr(_ path: String) -> sockaddr_un? {
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(path.utf8)
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+    guard pathBytes.count < maxLen else { return nil }
+    withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+      ptr.withMemoryRebound(to: Int8.self, capacity: maxLen) { dst in
+        for i in 0..<maxLen {
+          dst[i] = i < pathBytes.count ? Int8(bitPattern: pathBytes[i]) : 0
+        }
+      }
+    }
+    return addr
+  }
+
+  private func acceptPendingClients() {
+    while true {
+      var addr = sockaddr_un()
+      var len = socklen_t(MemoryLayout<sockaddr_un>.size)
+      let clientFd = withUnsafeMutablePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+          Darwin.accept(listenFd, saPtr, &len)
+        }
+      }
+      if clientFd < 0 {
+        if errno == EAGAIN || errno == EWOULDBLOCK {
+          break
+        }
+        if errno == EINTR {
+          continue
+        }
+        break
+      }
+
+      var euid: uid_t = 0
+      var egid: gid_t = 0
+      guard setCloseOnExec(clientFd),
+            Darwin.getpeereid(clientFd, &euid, &egid) == 0,
+            euid == getuid() else {
+        Darwin.close(clientFd)
+        continue
+      }
+
+      var noSigPipe: Int32 = 1
+      _ = Darwin.setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+      let flags = fcntl(clientFd, F_GETFL, 0)
+      if flags >= 0 {
+        _ = fcntl(clientFd, F_SETFL, flags | O_NONBLOCK)
+      }
+
+      stateLock.lock()
+      let atCapacity = connections.count >= Self.maxConnections
+      let assignedConnId = atCapacity ? 0 : nextConnectionId
+      if !atCapacity {
+        nextConnectionId += 1
+      }
+      let conn = InputSocketConnection(fd: clientFd, connectionId: assignedConnId)
+      if !atCapacity {
+        connections[clientFd] = conn
+      }
+      stateLock.unlock()
+
+      if atCapacity {
+        Darwin.close(clientFd)
+        continue
+      }
+
+      let timer = DispatchSource.makeTimerSource(queue: conn.readQueue)
+      timer.schedule(deadline: .now() + Self.helloTimeoutSeconds)
+      timer.setEventHandler { [weak self, weak conn] in
+        guard let self = self, let conn = conn else { return }
+        if !conn.isAuthenticated {
+          self.closeConnection(conn)
+        }
+      }
+      conn.helloTimer = timer
+      timer.resume()
+
+      let readSrc = DispatchSource.makeReadSource(fileDescriptor: clientFd, queue: conn.readQueue)
+      readSrc.setEventHandler { [weak self, weak conn] in
+        guard let self = self, let conn = conn else { return }
+        self.readFromClient(conn)
+      }
+      conn.readSource = readSrc
+      readSrc.resume()
+    }
+  }
+
+  private func closeConnection(_ conn: InputSocketConnection) {
+    stateLock.lock()
+    connections.removeValue(forKey: conn.fd)
+    stateLock.unlock()
+    conn.helloTimer?.cancel()
+    conn.helloTimer = nil
+    conn.readSource?.cancel()
+    conn.readSource = nil
+    _ = conn.closeSafely()
+  }
+
+  private func sendResponse(_ obj: [String: Any], to conn: InputSocketConnection) {
+    if !conn.writeJson(obj, timeoutMs: writeTimeoutMs) {
+      closeConnection(conn)
+    }
+  }
+
+  private func appendInputAuditLog(connId: Int64, cmd: String, result: String) {
+    let dirPath = (auditLogPath as NSString).deletingLastPathComponent
+    guard isSafeDirectoryPath(dirPath), prepareSocketDirectory(dirPath) else { return }
+
+    auditLock.lock()
+    defer { auditLock.unlock() }
+
+    var existingStat = Darwin.stat()
+    if Darwin.lstat(auditLogPath, &existingStat) == 0 {
+      guard (existingStat.st_mode & S_IFMT) == S_IFREG, existingStat.st_uid == getuid() else {
+        return
+      }
+      if existingStat.st_size >= maxAuditBytes {
+        _ = Darwin.unlink(auditRotatePath)
+        _ = Darwin.rename(auditLogPath, auditRotatePath)
+      }
+    } else if errno != ENOENT {
+      return
+    }
+
+    let afd = Darwin.open(auditLogPath, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard afd >= 0 else { return }
+    defer { Darwin.close(afd) }
+
+    var fstatBuf = Darwin.stat()
+    guard Darwin.fstat(afd, &fstatBuf) == 0,
+          (fstatBuf.st_mode & S_IFMT) == S_IFREG,
+          fstatBuf.st_uid == getuid() else {
+      return
+    }
+    if (fstatBuf.st_mode & 0o777) != 0o600 {
+      _ = Darwin.fchmod(afd, 0o600)
+    }
+
+    let ts = ISO8601DateFormatter().string(from: Date())
+    let entry: [String: Any] = [
+      "ts": ts,
+      "connId": connId,
+      "cmd": cmd,
+      "result": result
+    ]
+    guard var data = try? JSONSerialization.data(withJSONObject: entry) else { return }
+    data.append(0x0A)
+    var written = 0
+    while written < data.count {
+      let n = data.withUnsafeBytes { raw in
+        Darwin.write(afd, raw.baseAddress!.advanced(by: written), data.count - written)
+      }
+      if n > 0 {
+        written += n
+      } else if n < 0 && errno == EINTR {
+        continue
+      } else {
+        break
+      }
+    }
+  }
+
+  private func readFromClient(_ conn: InputSocketConnection) {
+    var chunk = [UInt8](repeating: 0, count: 16_384)
+    while !conn.isClosed {
+      let n = Darwin.read(conn.fd, &chunk, chunk.count)
+      if n > 0 {
+        let data = Data(chunk[0..<n])
+        let (lines, oversized) = conn.appendAndExtractLines(data, maxLineBytes: Self.maxLineBytes)
+        for lineData in lines {
+          handleLine(lineData, conn: conn)
+        }
+        if oversized {
+          sendResponse(["id": NSNull(), "ok": false, "message": "line_too_large"], to: conn)
+          closeConnection(conn)
+          return
+        }
+      } else if n == 0 {
+        closeConnection(conn)
+        return
+      } else if errno == EINTR {
+        continue
+      } else if errno == EAGAIN || errno == EWOULDBLOCK {
+        return
+      } else {
+        closeConnection(conn)
+        return
+      }
+    }
+  }
+
+  private func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+    let aBytes = Array(a.utf8)
+    let bBytes = Array(b.utf8)
+    let maxLen = max(aBytes.count, bBytes.count)
+    var diff: UInt8 = aBytes.count == bBytes.count ? 0 : 1
+    for i in 0..<maxLen {
+      let x: UInt8 = i < aBytes.count ? aBytes[i] : 0
+      let y: UInt8 = i < bBytes.count ? bBytes[i] : 0
+      diff |= (x ^ y)
+    }
+    return diff == 0
+  }
+
+  private func nowMs() -> Int64 {
+    Int64(Date().timeIntervalSince1970 * 1000.0)
+  }
+
+  private func finiteDouble(_ val: Any?) -> Double? {
+    if let n = val as? NSNumber {
+      if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+      let d = n.doubleValue
+      return d.isFinite ? d : nil
+    }
+    return nil
+  }
+
+  private func finiteInt64(_ val: Any?) -> Int64? {
+    guard let d = finiteDouble(val), d >= Double(Int64.min / 2), d <= Double(Int64.max / 2), d.rounded() == d else {
+      return nil
+    }
+    return Int64(d)
+  }
+
+  private func isPointInDisplays(_ x: Double, _ y: Double, displays: [[String: Any]]) -> Bool {
+    for d in displays {
+      guard let dx = d["x"] as? Int,
+            let dy = d["y"] as? Int,
+            let dw = d["width"] as? Int,
+            let dh = d["height"] as? Int else {
+        continue
+      }
+      if x >= Double(dx) && x < Double(dx + dw) && y >= Double(dy) && y < Double(dy + dh) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private func handleLine(_ lineData: Data, conn: InputSocketConnection) {
+    guard let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+          let reqId = finiteInt64(obj["id"]),
+          let cmd = obj["cmd"] as? String else {
+      sendResponse(["id": NSNull(), "ok": false, "message": "malformed_json"], to: conn)
+      return
+    }
+    let params = (obj["params"] as? [String: Any]) ?? [:]
+
+    if cmd == "hello" {
+      if conn.isAuthenticated {
+        sendResponse(["id": reqId, "ok": false, "message": "already_authenticated"], to: conn)
+        return
+      }
+      let proto = finiteInt64(params["protocol"])
+      let token = (params["token"] as? String) ?? ""
+      guard proto == 1 else {
+        sendResponse(["id": reqId, "ok": false, "message": "unsupported_protocol"], to: conn)
+        closeConnection(conn)
+        return
+      }
+      guard constantTimeEqual(token, expectedToken) else {
+        sendResponse(["id": reqId, "ok": false, "message": "unauthorized"], to: conn)
+        closeConnection(conn)
+        return
+      }
+      conn.authenticate()
+      conn.helloTimer?.cancel()
+      conn.helloTimer = nil
+      sendResponse(["id": reqId, "ok": true, "message": "hello"], to: conn)
+      return
+    }
+
+    guard conn.isAuthenticated else {
+      sendResponse(["id": reqId, "ok": false, "message": "unauthorized"], to: conn)
+      closeConnection(conn)
+      return
+    }
+
+    if cmd == "set_state" {
+      guard let state = params["state"] as? String,
+            state == "active" || state == "paused" || state == "stopped",
+            let seq = finiteInt64(params["seq"]) else {
+        sendResponse(["id": reqId, "ok": false, "message": "invalid_params"], to: conn)
+        return
+      }
+      guard conn.updateState(state, seq: seq) else {
+        sendResponse(["id": reqId, "ok": false, "message": "stale_state_seq"], to: conn)
+        return
+      }
+      sendResponse(["id": reqId, "ok": true, "data": ["state": state, "seq": seq]], to: conn)
+      return
+    }
+
+    if cmd == "cancel_all" {
+      conn.advanceCancelWatermark(reqId)
+      sendResponse(["id": reqId, "ok": true, "data": ["cancelledBeforeId": reqId]], to: conn)
+      return
+    }
+
+    if cmd == "mouse_position" {
+      guard let pos = poster.mousePosition() else {
+        sendResponse(["id": reqId, "ok": false, "message": "mouse_position_unavailable"], to: conn)
+        return
+      }
+      sendResponse(["id": reqId, "ok": true, "data": ["x": Int(pos.x.rounded()), "y": Int(pos.y.rounded())]], to: conn)
+      return
+    }
+
+    if cmd == "display_info" {
+      let displays = poster.activeDisplays()
+      let mainId = Int(poster.mainDisplayId())
+      let mainDisplay = displays.first { ($0["displayId"] as? Int) == mainId } ?? displays.first { ($0["isMain"] as? Bool) == true } ?? displays.first
+      var data: [String: Any] = ["displays": displays]
+      if let m = mainDisplay {
+        data["main"] = [
+          "displayId": m["displayId"] ?? mainId,
+          "width": m["width"] ?? 0,
+          "height": m["height"] ?? 0,
+          "scale": m["scale"] ?? 1.0
+        ]
+      }
+      sendResponse(["id": reqId, "ok": true, "data": data], to: conn)
+      return
+    }
+
+    let inputCommands: Set<String> = ["click", "double_click", "drag", "move", "scroll"]
+    guard inputCommands.contains(cmd) else {
+      sendResponse(["id": reqId, "ok": false, "message": "unknown_command"], to: conn)
+      return
+    }
+
+    let curState = conn.sessionState
+    guard curState == "active" else {
+      sendResponse(["id": reqId, "ok": false, "message": curState == "paused" ? "session_paused" : "session_stopped"], to: conn)
+      return
+    }
+
+    guard let deadlineMs = finiteInt64(params["deadlineMs"]) else {
+      sendResponse(["id": reqId, "ok": false, "message": "invalid_params"], to: conn)
+      return
+    }
+    if nowMs() > deadlineMs {
+      sendResponse(["id": reqId, "ok": false, "message": "deadline_exceeded"], to: conn)
+      return
+    }
+
+    guard poster.isAccessibilityTrusted() else {
+      sendResponse(["id": reqId, "ok": false, "message": "accessibility_not_granted"], to: conn)
+      return
+    }
+
+    guard validateInputParams(cmd: cmd, params: params) else {
+      sendResponse(["id": reqId, "ok": false, "message": "invalid_params"], to: conn)
+      return
+    }
+
+    stateLock.lock()
+    let canEnqueue = globalQueuedCount < Self.maxGlobalQueue && conn.queuedCount < Self.maxPerConnQueue
+    if canEnqueue {
+      globalQueuedCount += 1
+      conn.adjustQueued(1)
+    }
+    stateLock.unlock()
+
+    guard canEnqueue else {
+      sendResponse(["id": reqId, "ok": false, "message": "queue_full"], to: conn)
+      return
+    }
+
+    execQueue.async { [weak self] in
+      guard let self = self else { return }
+      defer {
+        self.stateLock.lock()
+        self.globalQueuedCount = max(0, self.globalQueuedCount - 1)
+        self.stateLock.unlock()
+        conn.adjustQueued(-1)
+      }
+      self.executeQueuedCommand(id: reqId, cmd: cmd, params: params, deadlineMs: deadlineMs, conn: conn)
+    }
+  }
+
+  private func validateInputParams(cmd: String, params: [String: Any]) -> Bool {
+    switch cmd {
+    case "click", "double_click", "move":
+      guard let x = finiteDouble(params["x"]), let y = finiteDouble(params["y"]) else { return false }
+      if cmd == "click", let btn = params["button"] as? String, btn != "left" && btn != "right" {
+        return false
+      }
+      let displays = poster.activeDisplays()
+      return isPointInDisplays(x, y, displays: displays)
+    case "drag":
+      guard let sx = finiteDouble(params["startX"]),
+            let sy = finiteDouble(params["startY"]),
+            let ex = finiteDouble(params["endX"]),
+            let ey = finiteDouble(params["endY"]) else { return false }
+      let steps = finiteInt64(params["steps"]) ?? 9
+      let delayMs = finiteInt64(params["delayMs"]) ?? 15
+      guard steps >= 1 && steps <= Int64(Self.maxDragSteps),
+            delayMs >= 0 && delayMs <= Int64(Self.maxDragDelayMs) else { return false }
+      let displays = poster.activeDisplays()
+      return isPointInDisplays(sx, sy, displays: displays) && isPointInDisplays(ex, ey, displays: displays)
+    case "scroll":
+      guard let w1 = finiteInt64(params["wheel1"]),
+            let w2 = finiteInt64(params["wheel2"]) else { return false }
+      return abs(w1) <= Int64(Self.maxAbsScroll) && abs(w2) <= Int64(Self.maxAbsScroll)
+    default:
+      return false
+    }
+  }
+
+  private func executeQueuedCommand(id: Int64, cmd: String, params: [String: Any], deadlineMs: Int64, conn: InputSocketConnection) {
+    let finishWithAudit: (Bool, String) -> Void = { ok, msg in
+      self.appendInputAuditLog(connId: conn.connectionId, cmd: cmd, result: ok ? "ok" : msg)
+      self.sendResponse(["id": id, "ok": ok, "message": msg], to: conn)
+    }
+
+    if conn.isClosed { return }
+    if conn.isCancelled(id) {
+      finishWithAudit(false, "cancelled")
+      return
+    }
+    if nowMs() > deadlineMs {
+      finishWithAudit(false, "deadline_exceeded")
+      return
+    }
+    let curState = conn.sessionState
+    guard curState == "active" else {
+      finishWithAudit(false, curState == "paused" ? "session_paused" : "session_stopped")
+      return
+    }
+
+    switch cmd {
+    case "move":
+      let x = Int(finiteDouble(params["x"])!.rounded())
+      let y = Int(finiteDouble(params["y"])!.rounded())
+      let ok = poster.postMove(x: x, y: y)
+      finishWithAudit(ok, ok ? "ok" : "post_failed")
+
+    case "click":
+      let x = Int(finiteDouble(params["x"])!.rounded())
+      let y = Int(finiteDouble(params["y"])!.rounded())
+      let btn = (params["button"] as? String) == "right" ? "right" : "left"
+      guard poster.postMove(x: x, y: y) else {
+        finishWithAudit(false, "post_failed")
+        return
+      }
+      usleep(30_000)
+      if conn.isClosed { return }
+      if conn.isCancelled(id) {
+        finishWithAudit(false, "cancelled")
+        return
+      }
+      var isDown = false
+      defer {
+        if isDown {
+          _ = poster.postMouseUp(x: x, y: y, button: btn, clickState: 1)
+          isDown = false
+        }
+      }
+      guard poster.postMouseDown(x: x, y: y, button: btn, clickState: 1) else {
+        finishWithAudit(false, "post_failed")
+        return
+      }
+      isDown = true
+      let upOk = poster.postMouseUp(x: x, y: y, button: btn, clickState: 1)
+      isDown = false
+      finishWithAudit(upOk, upOk ? "ok" : "post_failed")
+
+    case "double_click":
+      let x = Int(finiteDouble(params["x"])!.rounded())
+      let y = Int(finiteDouble(params["y"])!.rounded())
+      var isDown = false
+      var currentClickState: Int64 = 1
+      defer {
+        if isDown {
+          _ = poster.postMouseUp(x: x, y: y, button: "left", clickState: currentClickState)
+          isDown = false
+        }
+      }
+      for clickNum in 1...2 {
+        currentClickState = Int64(clickNum)
+        if conn.isClosed { return }
+        if conn.isCancelled(id) {
+          finishWithAudit(false, "cancelled")
+          return
+        }
+        if nowMs() > deadlineMs {
+          finishWithAudit(false, "deadline_exceeded")
+          return
+        }
+        guard poster.postMouseDown(x: x, y: y, button: "left", clickState: currentClickState) else {
+          finishWithAudit(false, "post_failed")
+          return
+        }
+        isDown = true
+        let upOk = poster.postMouseUp(x: x, y: y, button: "left", clickState: currentClickState)
+        isDown = false
+        if !upOk {
+          finishWithAudit(false, "post_failed")
+          return
+        }
+      }
+      finishWithAudit(true, "ok")
+
+    case "drag":
+      let sx = finiteDouble(params["startX"])!
+      let sy = finiteDouble(params["startY"])!
+      let ex = finiteDouble(params["endX"])!
+      let ey = finiteDouble(params["endY"])!
+      let steps = Int(finiteInt64(params["steps"]) ?? 9)
+      let delayMs = Int(finiteInt64(params["delayMs"]) ?? 15)
+
+      var lastX = Int(sx.rounded())
+      var lastY = Int(sy.rounded())
+      var isDown = false
+      defer {
+        if isDown {
+          _ = poster.postMouseUp(x: lastX, y: lastY, button: "left", clickState: 1)
+          isDown = false
+        }
+      }
+
+      guard poster.postMove(x: lastX, y: lastY) else {
+        finishWithAudit(false, "post_failed")
+        return
+      }
+      // 30ms settle delay between initial move and mouseDown, matching click.
+      usleep(30_000)
+      if conn.isClosed { return }
+      if conn.isCancelled(id) {
+        finishWithAudit(false, "cancelled")
+        return
+      }
+      if nowMs() > deadlineMs {
+        finishWithAudit(false, "deadline_exceeded")
+        return
+      }
+      guard poster.postMouseDown(x: lastX, y: lastY, button: "left", clickState: 1) else {
+        finishWithAudit(false, "post_failed")
+        return
+      }
+      isDown = true
+
+      for step in 1...steps {
+        if conn.isClosed { return }
+        if conn.isCancelled(id) {
+          finishWithAudit(false, "cancelled")
+          return
+        }
+        if nowMs() > deadlineMs {
+          finishWithAudit(false, "deadline_exceeded")
+          return
+        }
+        if conn.sessionState != "active" {
+          finishWithAudit(false, conn.sessionState == "paused" ? "session_paused" : "session_stopped")
+          return
+        }
+        let t = Double(step) / Double(steps + 1)
+        lastX = Int((sx + (ex - sx) * t).rounded())
+        lastY = Int((sy + (ey - sy) * t).rounded())
+        guard poster.postDragStep(x: lastX, y: lastY) else {
+          finishWithAudit(false, "post_failed")
+          return
+        }
+        if delayMs > 0 {
+          usleep(UInt32(delayMs * 1000))
+        }
+      }
+
+      if conn.isClosed { return }
+      if conn.isCancelled(id) {
+        finishWithAudit(false, "cancelled")
+        return
+      }
+      if nowMs() > deadlineMs {
+        finishWithAudit(false, "deadline_exceeded")
+        return
+      }
+      lastX = Int(ex.rounded())
+      lastY = Int(ey.rounded())
+      _ = poster.postDragStep(x: lastX, y: lastY)
+      let upOk = poster.postMouseUp(x: lastX, y: lastY, button: "left", clickState: 1)
+      isDown = false
+      finishWithAudit(upOk, upOk ? "ok" : "post_failed")
+
+    case "scroll":
+      let w1 = Int32(finiteInt64(params["wheel1"])!)
+      let w2 = Int32(finiteInt64(params["wheel2"])!)
+      let ok = poster.postScroll(wheel1: w1, wheel2: w2)
+      finishWithAudit(ok, ok ? "ok" : "post_failed")
+
+    default:
+      sendResponse(["id": id, "ok": false, "message": "unknown_command"], to: conn)
+    }
+  }
+}
+
+#if TESTING
+extension InputAutomationSocketServer {
+  func cloexecAudit() -> (lockOk: Bool, listenOk: Bool, clientCount: Int, clientsOk: Bool) {
+    let lockFlags = lockFd >= 0 ? fcntl(lockFd, F_GETFD, 0) : -1
+    let listenFlags = listenFd >= 0 ? fcntl(listenFd, F_GETFD, 0) : -1
+    stateLock.lock()
+    let fds = Array(connections.keys)
+    stateLock.unlock()
+    let clientsOk = !fds.isEmpty && fds.allSatisfy { fd in
+      let fl = fcntl(fd, F_GETFD, 0)
+      return fl >= 0 && (fl & FD_CLOEXEC) != 0
+    }
+    return (
+      lockFlags >= 0 && (lockFlags & FD_CLOEXEC) != 0,
+      listenFlags >= 0 && (listenFlags & FD_CLOEXEC) != 0,
+      fds.count,
+      clientsOk
+    )
+  }
+
+  func makeUnixAddrForTest(_ path: String) -> sockaddr_un? {
+    makeUnixSockAddr(path)
+  }
+}
+
+private final class RecordingInputEventPoster: InputEventPoster {
+  private let logPath: String
+  private let trusted: Bool
+  private let fixtureDisplays: [[String: Any]]?
+  private let fixtureMainId: UInt32?
+  private let writeLock = NSLock()
+  private let displayProvider = CGEventInputPoster()
+
+  init(logPath: String, trusted: Bool, fixtureDisplays: [[String: Any]]? = nil, fixtureMainId: UInt32? = nil) {
+    self.logPath = logPath
+    self.trusted = trusted
+    self.fixtureDisplays = fixtureDisplays
+    self.fixtureMainId = fixtureMainId
+    try? "".write(toFile: logPath, atomically: true, encoding: .utf8)
+  }
+
+  private func record(_ entry: [String: Any]) {
+    writeLock.lock()
+    defer { writeLock.unlock() }
+    var tagged = entry
+    tagged["userData"] = 0x5745444E
+    tagged["tMs"] = Int64(DispatchTime.now().uptimeNanoseconds / 1_000_000)
+    guard var data = try? JSONSerialization.data(withJSONObject: tagged) else { return }
+    data.append(0x0A)
+    if let handle = FileHandle(forWritingAtPath: logPath) {
+      _ = try? handle.seekToEnd()
+      try? handle.write(contentsOf: data)
+      try? handle.close()
+    } else {
+      FileManager.default.createFile(atPath: logPath, contents: data, attributes: nil)
+    }
+  }
+
+  func isAccessibilityTrusted() -> Bool { trusted }
+
+  func mousePosition() -> (x: Double, y: Double)? { (120, 240) }
+
+  func mainDisplayId() -> UInt32 {
+    fixtureMainId ?? displayProvider.mainDisplayId()
+  }
+
+  func activeDisplays() -> [[String: Any]] {
+    if let fixtureDisplays = fixtureDisplays {
+      return fixtureDisplays
+    }
+    let real = displayProvider.activeDisplays()
+    if !real.isEmpty { return real }
+    return [["index": 0, "displayId": 1, "isMain": true, "x": 0, "y": 0, "width": 1440, "height": 900, "scale": 2.0]]
+  }
+
+  func postMove(x: Int, y: Int) -> Bool {
+    record(["event": "move", "x": x, "y": y])
+    return true
+  }
+
+  func postMouseDown(x: Int, y: Int, button: String, clickState: Int64) -> Bool {
+    record(["event": "mouseDown", "x": x, "y": y, "button": button, "clickState": clickState])
+    return true
+  }
+
+  func postMouseUp(x: Int, y: Int, button: String, clickState: Int64) -> Bool {
+    record(["event": "mouseUp", "x": x, "y": y, "button": button, "clickState": clickState])
+    return true
+  }
+
+  func postDragStep(x: Int, y: Int) -> Bool {
+    record(["event": "dragStep", "x": x, "y": y])
+    return true
+  }
+
+  func postScroll(wheel1: Int32, wheel2: Int32) -> Bool {
+    record(["event": "scroll", "wheel1": Int(wheel1), "wheel2": Int(wheel2)])
+    return true
+  }
+}
+
+private func runFdReuseRaceSelfTest() -> Int32 {
+  // 1) Deterministic socketpair write-timeout test on full nonblocking buffer.
+  var tsv: [Int32] = [-1, -1]
+  guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &tsv) == 0 else { return 10 }
+  var tNoSig: Int32 = 1
+  _ = Darwin.setsockopt(tsv[0], SOL_SOCKET, SO_NOSIGPIPE, &tNoSig, socklen_t(MemoryLayout<Int32>.size))
+  var tBuf: Int32 = 1024
+  _ = Darwin.setsockopt(tsv[0], SOL_SOCKET, SO_SNDBUF, &tBuf, socklen_t(MemoryLayout<Int32>.size))
+  let tFlags = fcntl(tsv[0], F_GETFL, 0)
+  if tFlags >= 0 { _ = fcntl(tsv[0], F_SETFL, tFlags | O_NONBLOCK) }
+  let timeoutConn = InputSocketConnection(fd: tsv[0])
+  let fillChunk = [UInt8](repeating: 0x42, count: 4096)
+  while true {
+    let n = fillChunk.withUnsafeBytes { Darwin.write(tsv[0], $0.baseAddress!, fillChunk.count) }
+    if n <= 0 { break }
+  }
+  let bigMsg = String(repeating: "T", count: 8192)
+  let timedOutOk = !timeoutConn.writeJson(["id": 1, "ok": true, "message": bigMsg], timeoutMs: 40)
+  _ = timeoutConn.closeSafely()
+  Darwin.close(tsv[1])
+  guard timedOutOk && timeoutConn.isClosed else { return 11 }
+
+  // 2) Deterministic blocked-writer unblock via shutdown(SHUT_RDWR), concurrent close, and FD reuse protection.
+  var sv: [Int32] = [-1, -1]
+  guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &sv) == 0 else { return 1 }
+  var sNoSig: Int32 = 1
+  _ = Darwin.setsockopt(sv[0], SOL_SOCKET, SO_NOSIGPIPE, &sNoSig, socklen_t(MemoryLayout<Int32>.size))
+  var smallBuf: Int32 = 1024
+  _ = Darwin.setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &smallBuf, socklen_t(MemoryLayout<Int32>.size))
+  let flags = fcntl(sv[0], F_GETFL, 0)
+  if flags >= 0 { _ = fcntl(sv[0], F_SETFL, flags | O_NONBLOCK) }
+
+  let conn = InputSocketConnection(fd: sv[0])
+  let filler = [UInt8](repeating: 0x41, count: 4096)
+  while true {
+    let n = filler.withUnsafeBytes { Darwin.write(sv[0], $0.baseAddress!, filler.count) }
+    if n <= 0 { break }
+  }
+
+  let bigText = String(repeating: "Z", count: 8192)
+  let entered = DispatchSemaphore(value: 0)
+  let finished = DispatchSemaphore(value: 0)
+  var writeResult = true
+  DispatchQueue.global().async {
+    entered.signal()
+    writeResult = conn.writeJson(["id": 1, "ok": true, "message": bigText], timeoutMs: 2000)
+    finished.signal()
+  }
+  entered.wait()
+  // Allow writer thread to enter poll(), then 4 concurrent closeSafely() calls race; exactly 1 initiates shutdown+close.
+  usleep(20_000)
+  let closeGroup = DispatchGroup()
+  let countLock = NSLock()
+  var closeInitiators = 0
+  for _ in 0..<4 {
+    closeGroup.enter()
+    DispatchQueue.global().async {
+      if conn.closeSafely() {
+        countLock.lock()
+        closeInitiators += 1
+        countLock.unlock()
+      }
+      closeGroup.leave()
+    }
+  }
+  guard closeGroup.wait(timeout: .now() + 1.0) == .success,
+        finished.wait(timeout: .now() + 1.0) == .success,
+        writeResult == false,
+        closeInitiators == 1 else {
+    Darwin.close(sv[1])
+    return 2
+  }
+
+  // Reuse the exact numeric FD sv[0] as the write end of a fresh pipe, keeping the read end on a distinct FD.
+  var pipeFds: [Int32] = [-1, -1]
+  guard Darwin.pipe(&pipeFds) == 0 else {
+    Darwin.close(sv[1])
+    return 3
+  }
+  let safeReadFd = fcntl(pipeFds[0], F_DUPFD_CLOEXEC, sv[0] + 1)
+  Darwin.close(pipeFds[0])
+  guard safeReadFd >= 0 else {
+    Darwin.close(pipeFds[1])
+    Darwin.close(sv[1])
+    return 3
+  }
+  _ = Darwin.dup2(pipeFds[1], sv[0])
+  Darwin.close(pipeFds[1])
+  let pf = fcntl(safeReadFd, F_GETFL, 0)
+  if pf >= 0 { _ = fcntl(safeReadFd, F_SETFL, pf | O_NONBLOCK) }
+
+  // Repeated close attempt after FD reuse MUST NOT close/shutdown the reused descriptor.
+  let repeatClosed = conn.closeSafely()
+  let lateWrite = conn.writeJson(["id": 2, "ok": true, "message": "LEAK"], timeoutMs: 200)
+  var checkBuf = [UInt8](repeating: 0, count: 64)
+  let leakedBytes = Darwin.read(safeReadFd, &checkBuf, checkBuf.count)
+
+  // Verify the reused FD sv[0] still writes cleanly to safeReadFd (was not closed or shut down by repeated close).
+  let probe = Array("OK".utf8)
+  let probeWritten = probe.withUnsafeBytes { Darwin.write(sv[0], $0.baseAddress!, probe.count) }
+  var probeOut = [UInt8](repeating: 0, count: 8)
+  let probeRead = Darwin.read(safeReadFd, &probeOut, probeOut.count)
+
+  Darwin.close(safeReadFd)
+  Darwin.close(sv[0])
+  Darwin.close(sv[1])
+  guard repeatClosed == false && lateWrite == false && leakedBytes <= 0 && probeWritten == 2 && probeRead == 2 else {
+    return 4
+  }
+  return 0
+}
+
+private func runConcurrentTwoThreadCloseSelfTest() -> Int32 {
+  var sv: [Int32] = [-1, -1]
+  guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &sv) == 0 else { return 1 }
+  let conn = InputSocketConnection(fd: sv[0], connectionId: 101)
+  let ready = DispatchSemaphore(value: 0)
+  let go1 = DispatchSemaphore(value: 0)
+  let go2 = DispatchSemaphore(value: 0)
+  let group = DispatchGroup()
+  let resultLock = NSLock()
+  var results: [Bool] = []
+
+  for go in [go1, go2] {
+    group.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+      ready.signal()
+      go.wait()
+      let won = conn.closeSafely()
+      resultLock.lock()
+      results.append(won)
+      resultLock.unlock()
+      group.leave()
+    }
+  }
+  ready.wait()
+  ready.wait()
+  go1.signal()
+  go2.signal()
+  guard group.wait(timeout: .now() + 2.0) == .success else {
+    Darwin.close(sv[1])
+    return 2
+  }
+  Darwin.close(sv[1])
+  let trueCount = results.filter { $0 }.count
+  let falseCount = results.filter { !$0 }.count
+  return (trueCount == 1 && falseCount == 1 && conn.isClosed) ? 0 : 3
+}
+
+private func runRepeatedCloseSelfTest() -> Int32 {
+  var sv: [Int32] = [-1, -1]
+  guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &sv) == 0 else { return 1 }
+  let conn = InputSocketConnection(fd: sv[0], connectionId: 102)
+  let first = conn.closeSafely()
+  let second = conn.closeSafely()
+  let third = conn.closeSafely()
+  guard first == true && second == false && third == false else {
+    Darwin.close(sv[1])
+    return 2
+  }
+
+  var pipeFds: [Int32] = [-1, -1]
+  guard Darwin.pipe(&pipeFds) == 0 else {
+    Darwin.close(sv[1])
+    return 3
+  }
+  let safeReadFd = fcntl(pipeFds[0], F_DUPFD_CLOEXEC, sv[0] + 1)
+  Darwin.close(pipeFds[0])
+  guard safeReadFd >= 0 else {
+    Darwin.close(pipeFds[1])
+    Darwin.close(sv[1])
+    return 4
+  }
+  _ = Darwin.dup2(pipeFds[1], sv[0])
+  Darwin.close(pipeFds[1])
+  let fourthAfterReuse = conn.closeSafely()
+  let probe = Array("OK".utf8)
+  let probeWritten = probe.withUnsafeBytes { Darwin.write(sv[0], $0.baseAddress!, probe.count) }
+  var probeOut = [UInt8](repeating: 0, count: 8)
+  let probeRead = Darwin.read(safeReadFd, &probeOut, probeOut.count)
+  Darwin.close(safeReadFd)
+  Darwin.close(sv[0])
+  Darwin.close(sv[1])
+  return (fourthAfterReuse == false && probeWritten == 2 && probeRead == 2) ? 0 : 5
+}
+
+private func runBlockedWriterCloseSelfTest() -> Int32 {
+  var sv: [Int32] = [-1, -1]
+  guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &sv) == 0 else { return 1 }
+  var sNoSig: Int32 = 1
+  _ = Darwin.setsockopt(sv[0], SOL_SOCKET, SO_NOSIGPIPE, &sNoSig, socklen_t(MemoryLayout<Int32>.size))
+  var smallBuf: Int32 = 1024
+  _ = Darwin.setsockopt(sv[0], SOL_SOCKET, SO_SNDBUF, &smallBuf, socklen_t(MemoryLayout<Int32>.size))
+  let flags = fcntl(sv[0], F_GETFL, 0)
+  if flags >= 0 { _ = fcntl(sv[0], F_SETFL, flags | O_NONBLOCK) }
+
+  let conn = InputSocketConnection(fd: sv[0], connectionId: 103)
+  let filler = [UInt8](repeating: 0x41, count: 4096)
+  while true {
+    let n = filler.withUnsafeBytes { Darwin.write(sv[0], $0.baseAddress!, filler.count) }
+    if n <= 0 { break }
+  }
+
+  let bigText = String(repeating: "B", count: 8192)
+  let entered = DispatchSemaphore(value: 0)
+  let finished = DispatchSemaphore(value: 0)
+  var writeResult = true
+  DispatchQueue.global(qos: .userInitiated).async {
+    entered.signal()
+    writeResult = conn.writeJson(["id": 1, "ok": true, "message": bigText], timeoutMs: 5000)
+    finished.signal()
+  }
+  entered.wait()
+  sched_yield()
+  let closeWon = conn.closeSafely()
+  // Blocked 5s write must unblock immediately via shutdown(SHUT_RDWR) well before 500ms.
+  guard finished.wait(timeout: .now() + 0.5) == .success, writeResult == false, closeWon == true, conn.isClosed else {
+    Darwin.close(sv[1])
+    return 2
+  }
+  Darwin.close(sv[1])
+  return 0
+}
+#endif
+
 final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
+  private let inputSocketServer = InputAutomationSocketServer()
+  private var helperStatusItem: NSMenuItem!
   private var statusItem: NSStatusItem!
   private var orbController: SiriOrbWindowController!
   private var commandBar: CommandBarController!
@@ -1697,12 +3277,26 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     stopScreenAssistItem.isEnabled = false
     menu.addItem(stopScreenAssistItem)
     menu.addItem(makeItem("Preview Orb", action: #selector(previewOrb), key: "o"))
+    helperStatusItem = NSMenuItem(title: "Input helper ready", action: nil, keyEquivalent: "")
+    helperStatusItem.isEnabled = false
+    menu.addItem(helperStatusItem)
     menu.addItem(NSMenuItem.separator())
     menu.addItem(makeItem("Cancel / Stop Speaking", action: #selector(stopAll), key: "x"))
     menu.addItem(makeItem("Quit Lucky", action: #selector(quitApp), key: "q"))
 
     statusItem.menu = menu
     registerHotKeys()
+    switch inputSocketServer.start() {
+    case .started:
+      helperStatusItem.title = "Input helper active"
+    case .lockHeld:
+      fputs("[InputSocket] Duplicate Lucky instance exiting cleanly.\n", stderr)
+      NSApplication.shared.terminate(nil)
+      return
+    case .failed(let reason):
+      fputs("[InputSocket] Startup failed (\(reason)); keeping menu bar active.\n", stderr)
+      helperStatusItem.title = "Input helper unavailable"
+    }
     DispatchQueue.global(qos: .utility).async { [weak self] in
       guard let self = self else { return }
       self.warmTts.warmUp(projectRoot: self.projectRoot, edgeBin: self.resolveEdgeTtsBinary())
@@ -2578,6 +4172,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   }
 
   @objc private func quitApp() {
+    inputSocketServer.stop()
     stopSkydiveMode()
     wakeDetector.stop()
     cancelCurrentActivity()
@@ -2585,14 +4180,136 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    inputSocketServer.stop()
     stopSkydiveMode()
     wakeDetector.stop()
     cancelCurrentActivity()
   }
 }
 
+#if TESTING
+func runSocketTestHarness() {
+  let args = CommandLine.arguments
+  if args.contains("--self-test-fd-race") {
+    exit(runFdReuseRaceSelfTest())
+  }
+  if args.contains("--self-test-concurrent-close") {
+    exit(runConcurrentTwoThreadCloseSelfTest())
+  }
+  if args.contains("--self-test-repeated-close") {
+    exit(runRepeatedCloseSelfTest())
+  }
+  if args.contains("--self-test-blocked-writer-close") {
+    exit(runBlockedWriterCloseSelfTest())
+  }
+  if args.contains("--self-test-cloexec") {
+    let dir = (args.first { $0.hasPrefix("--dir=") }?.dropFirst("--dir=".count)).map(String.init) ?? ""
+    guard !dir.isEmpty else { exit(2) }
+    let sockPath = (dir as NSString).appendingPathComponent("input.sock")
+    let srv = InputAutomationSocketServer(socketPath: sockPath, poster: RecordingInputEventPoster(logPath: (dir as NSString).appendingPathComponent("ev.jsonl"), trusted: true))
+    guard srv.start() == .started else { exit(3) }
+
+    // Connect a client socket so an accepted client FD is live while auditing FD_CLOEXEC and spawning child.
+    let cli = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+    guard cli >= 0, var addr = srv.makeUnixAddrForTest(sockPath) else {
+      srv.stop()
+      exit(5)
+    }
+    let connOk = withUnsafePointer(to: &addr) { ptr in
+      ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+        Darwin.connect(cli, saPtr, socklen_t(MemoryLayout<sockaddr_un>.size))
+      }
+    }
+    guard connOk == 0 else {
+      Darwin.close(cli)
+      srv.stop()
+      exit(6)
+    }
+
+    var audit = srv.cloexecAudit()
+    let deadline = Date().addingTimeInterval(0.5)
+    while audit.clientCount == 0 && Date() < deadline {
+      usleep(10_000)
+      audit = srv.cloexecAudit()
+    }
+    guard audit.lockOk && audit.listenOk && audit.clientCount == 1 && audit.clientsOk else {
+      Darwin.close(cli)
+      srv.stop()
+      fputs("FD_CLOEXEC audit failed: \(audit)\n", stderr)
+      exit(7)
+    }
+
+    let child = Process()
+    child.launchPath = "/bin/sh"
+    child.arguments = ["-c", "ls /dev/fd"]
+    let pipe = Pipe()
+    child.standardOutput = pipe
+    try? child.run()
+    child.waitUntilExit()
+    let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    let openFds = out.split(separator: "\n").compactMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    Darwin.close(cli)
+    srv.stop()
+    // Child shell should only have standard fds (0,1,2, and its own dir fd); no inherited lock/listen/client sockets > 5
+    let suspicious = openFds.filter { $0 > 5 }
+    if !suspicious.isEmpty {
+      fputs("Inherited extra fds: \(suspicious)\n", stderr)
+      exit(4)
+    }
+    exit(0)
+  }
+  guard args.count >= 3 else {
+    fputs("Usage: wednesday-input-test <socketPath> <eventLogPath> [--untrusted] [--write-timeout-ms=N] [--fixture-displays=JSON] [--fixture-main-id=N]\n", stderr)
+    exit(2)
+  }
+  let sockPath = args[1]
+  let logPath = args[2]
+  let trusted = !args.contains("--untrusted")
+  let writeTimeoutMs = Int32(args.first { $0.hasPrefix("--write-timeout-ms=") }?.dropFirst("--write-timeout-ms=".count) ?? "") ?? 250
+  let maxAuditBytes = off_t(Int64(args.first { $0.hasPrefix("--audit-max-bytes=") }?.dropFirst("--audit-max-bytes=".count) ?? "") ?? Int64(512 * 1024))
+  var fixtureDisplays: [[String: Any]]? = nil
+  if let raw = args.first(where: { $0.hasPrefix("--fixture-displays=") })?.dropFirst("--fixture-displays=".count),
+     let data = String(raw).data(using: .utf8),
+     let parsed = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] {
+    fixtureDisplays = parsed
+  }
+  let fixtureMainId = UInt32(args.first { $0.hasPrefix("--fixture-main-id=") }?.dropFirst("--fixture-main-id=".count) ?? "")
+  let poster = RecordingInputEventPoster(logPath: logPath, trusted: trusted, fixtureDisplays: fixtureDisplays, fixtureMainId: fixtureMainId)
+  let server = InputAutomationSocketServer(socketPath: sockPath, poster: poster, writeTimeoutMs: writeTimeoutMs, maxAuditBytes: maxAuditBytes)
+  switch server.start() {
+  case .started:
+    break
+  case .lockHeld:
+    fputs("Lock held\n", stderr)
+    exit(10)
+  case .failed(let reason):
+    fputs("Failed to start InputAutomationSocketServer: \(reason)\n", stderr)
+    exit(1)
+  }
+  signal(SIGTERM, SIG_IGN)
+  signal(SIGINT, SIG_IGN)
+  let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+  termSrc.setEventHandler {
+    server.stop()
+    exit(0)
+  }
+  termSrc.resume()
+  let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+  intSrc.setEventHandler {
+    server.stop()
+    exit(0)
+  }
+  intSrc.resume()
+  fputs("READY\n", stdout)
+  fflush(stdout)
+  dispatchMain()
+}
+
+runSocketTestHarness()
+#else
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let delegate = WednesdayMenuBarApp()
 app.delegate = delegate
 app.run()
+#endif

@@ -125,9 +125,19 @@ describe("McpServer", () => {
   it("rejects non-object requests with -32600, catches internal errors as -32603, and handles concurrent ping + cancel", async () => {
     /** @type {(v: boolean) => void} */
     let resolveConfirm = () => {};
+    /** @type {() => void} */
+    let markConfirmEntered = () => {};
+    const confirmEntered = new Promise((r) => {
+      markConfirmEntered = r;
+    });
     const { server } = createTestMcpServer({
       exposedActions: ["wednesday_run", "run_shell"],
-      confirmFn: () => new Promise((r) => { resolveConfirm = r; })
+      confirmFn: () => {
+        markConfirmEntered();
+        return new Promise((r) => {
+          resolveConfirm = r;
+        });
+      }
     });
 
     for (const bad of [null, 42, "str", []]) {
@@ -140,13 +150,14 @@ describe("McpServer", () => {
     const unknownMethod = await server.handleMessage({ jsonrpc: "2.0", id: 7, method: "unknown/method" });
     assert.equal((/** @type {{ code: number }} */ (unknownMethod?.["error"])).code, -32601);
 
-    // Start slow tool call, verify ping responds concurrently, then cancel via notifications/cancelled
+    // Start slow tool call, wait until confirmation prompt is actually pending, verify ping responds concurrently, then cancel
     const slowPromise = server.handleMessage({
       jsonrpc: "2.0",
       id: 8,
       method: "tools/call",
       params: { name: "run_shell", arguments: { command: "ls" } }
     });
+    await confirmEntered;
     const pingRes = await server.handleMessage({ jsonrpc: "2.0", id: 9, method: "ping" });
     assert.equal(pingRes?.["id"], 9);
     assert.deepEqual(pingRes?.["result"], {});

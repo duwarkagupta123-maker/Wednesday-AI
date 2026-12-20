@@ -18,6 +18,7 @@ import { createScreenActions } from "./actions/screen-actions.mjs";
 import { createScreenAgentAction } from "./actions/screen-agent.mjs";
 import { createMemoryActions } from "./actions/memory-actions.mjs";
 import { createMediaActions } from "./actions/media-actions.mjs";
+import { defaultInputSocketClient } from "./actions/input-socket-client.mjs";
 import { MemoryStore } from "./memory/memory-store.mjs";
 import { createBrain } from "./brain/brain-factory.mjs";
 import { MacosSpeaker } from "./voice/speaker.mjs";
@@ -66,7 +67,7 @@ function createCliAssistant(rl, useGuiConfirm = false) {
   const registry = new ActionRegistry();
   for (const handler of [
     ...createMacosActions(),
-    ...createScreenActions(),
+    ...createScreenActions({ inputClient: defaultInputSocketClient }),
     createScreenAgentAction(),
     ...createMemoryActions(memoryStore),
     ...createMediaActions()
@@ -180,7 +181,8 @@ async function main() {
       speaker,
       runCommand,
       wakeWords,
-      orbNotifier: createFileOrbNotifier()
+      orbNotifier: createFileOrbNotifier(),
+      inputClient: defaultInputSocketClient
     });
     const shutdown = () => {
       createFileOrbNotifier()("idle", "");
@@ -207,6 +209,7 @@ async function main() {
       process.exit(0);
     }
     console.log(`[${heard.mode}] > ${heard.text}`);
+    await defaultInputSocketClient.ensureTaskActive();
     const results = await assistant.handleInput(heard.text);
     await handleResults(results, speaker, speakEnabled);
     if (args.popup) {
@@ -221,6 +224,7 @@ async function main() {
   }
 
   if (args.commandText) {
+    await defaultInputSocketClient.ensureTaskActive();
     const results = await assistant.handleInput(args.commandText);
     await handleResults(results, speaker, speakEnabled);
     rl.close();
@@ -278,11 +282,13 @@ async function main() {
         continue;
       }
       console.log(`[${heard.mode}] > ${heard.text}`);
+      await defaultInputSocketClient.ensureTaskActive();
       const results = await assistant.handleInput(heard.text);
       await handleResults(results, speaker, speakEnabled);
       continue;
     }
 
+    await defaultInputSocketClient.ensureTaskActive();
     const results = await assistant.handleInput(trimmed);
     await handleResults(results, speaker, speakEnabled);
   }

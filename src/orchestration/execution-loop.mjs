@@ -109,6 +109,11 @@ export class ExecutionLoop {
         continue;
       }
 
+      if (check.paused) {
+        results.push(result);
+        break;
+      }
+
       if (check.repeatedFailure) {
         results.push({
           ok: false,

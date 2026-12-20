@@ -21,6 +21,7 @@ import { createScreenActions } from "../actions/screen-actions.mjs";
 import { createScreenAgentAction } from "../actions/screen-agent.mjs";
 import { createMemoryActions } from "../actions/memory-actions.mjs";
 import { createMediaActions } from "../actions/media-actions.mjs";
+import { defaultInputSocketClient } from "../actions/input-socket-client.mjs";
 import { MemoryStore } from "../memory/memory-store.mjs";
 import { createBrain } from "../brain/brain-factory.mjs";
 
@@ -70,16 +71,19 @@ export class McpServer {
   #assistant;
   /** @type {ReadonlySet<string>} */
   #exposedActions;
+  /** @type {import("../actions/input-socket-client.mjs").InputSocketClient | null} */
+  #inputClient;
   /** @type {Map<unknown, AbortController>} */
   #inFlight = new Map();
 
   /**
    * @param {WednesdayAssistant} assistant
-   * @param {{ exposedActions?: readonly string[] }} [options]
+   * @param {{ exposedActions?: readonly string[], inputClient?: import("../actions/input-socket-client.mjs").InputSocketClient | null }} [options]
    */
   constructor(assistant, options = {}) {
     this.#assistant = assistant;
     this.#exposedActions = new Set(options.exposedActions ?? DEFAULT_EXPOSED_ACTIONS);
+    this.#inputClient = options.inputClient ?? null;
   }
 
   /**
@@ -235,6 +239,7 @@ export class McpServer {
       if (!command) {
         return this.#toolResult(id, [{ ok: false, message: "Missing 'command' argument." }]);
       }
+      await this.#inputClient?.ensureTaskActive();
       const results = await this.#assistant.handleInput(command);
       if (signal?.aborted) {
         return { jsonrpc: "2.0", id, error: { code: -32800, message: "Request cancelled" } };
@@ -254,6 +259,7 @@ export class McpServer {
       return this.#toolResult(id, [{ ok: false, message: `Invalid arguments for '${name}': ${check.reason}` }]);
     }
 
+    await this.#inputClient?.ensureTaskActive();
     const result = await this.#assistant.executeIntent({ action: name, params: args });
     if (signal?.aborted) {
       return { jsonrpc: "2.0", id, error: { code: -32800, message: "Request cancelled" } };
@@ -301,7 +307,7 @@ async function startStdioServer() {
   const registry = new ActionRegistry();
   for (const handler of [
     ...createMacosActions(),
-    ...createScreenActions(),
+    ...createScreenActions({ inputClient: defaultInputSocketClient }),
     createScreenAgentAction(),
     ...createMemoryActions(memoryStore),
     ...createMediaActions()
@@ -319,7 +325,7 @@ async function startStdioServer() {
     runCommand
   });
 
-  const server = new McpServer(assistant, { exposedActions });
+  const server = new McpServer(assistant, { exposedActions, inputClient: defaultInputSocketClient });
   const rl = createInterface({ input: stdin, crlfDelay: Infinity });
 
   for await (const line of rl) {

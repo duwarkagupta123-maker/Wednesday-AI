@@ -9,7 +9,6 @@ import { existsSync, rmSync } from "node:fs";
 import { HybridVisionProvider } from "../vision/vision-provider.mjs";
 import { SkydiveScreenContext } from "../skydive/screen-stream.mjs";
 import { containsSensitiveSecret } from "../memory/memory-store.mjs";
-import { defaultInputSocketClient } from "./input-socket-client.mjs";
 
 /** Synthetic CGEvent user-data tag ("WEDN") so Wednesday ignores its own input during manual takeover. */
 export const WEDNESDAY_SYNTHETIC_EVENT_TAG = 0x5745444e;
@@ -136,9 +135,10 @@ function validateCoords(rawX, rawY) {
  * @param {Record<string, unknown>} params
  * @param {import("../core/types.mjs").CommandRunner} runCommand
  * @param {{ xKey?: string, yKey?: string }} [keys]
+ * @param {import("./input-socket-client.mjs").InputSocketClient | null} [inputClient]
  * @returns {Promise<{ ok: true, x: number, y: number, displayIndex?: number, scale?: number } | { ok: false, message: string }>}
  */
-async function resolveDisplayPoint(params, runCommand, keys = {}, inputClient = defaultInputSocketClient) {
+async function resolveDisplayPoint(params, runCommand, keys = {}, inputClient = null) {
   const xKey = keys.xKey ?? "x";
   const yKey = keys.yKey ?? "y";
   const pt = validateCoords(params[xKey], params[yKey]);
@@ -279,7 +279,7 @@ async function locateViaAccessibility(description, runCommand) {
 /**
  * Execute a native input/display command over the persistent Wednesday socket,
  * falling back to `swift -e` ONLY when the socket is unavailable before sending.
- * @param {import("./input-socket-client.mjs").InputSocketClient} inputClient
+ * @param {import("./input-socket-client.mjs").InputSocketClient | null} inputClient
  * @param {import("../core/types.mjs").ActionContext} ctx
  * @param {{
  *   cmd: string,
@@ -291,6 +291,10 @@ async function locateViaAccessibility(description, runCommand) {
  * @returns {Promise<import("../core/types.mjs").ActionResult>}
  */
 async function runSocketOrSwift(inputClient, ctx, spec) {
+  if (!inputClient) {
+    const out = await ctx.runCommand("swift", ["-e", spec.fallbackSwift()]);
+    return spec.formatSwiftResult(out);
+  }
   const sockRes = await inputClient.request(spec.cmd, spec.params, { signal: ctx.signal });
   if (sockRes.aborted) {
     return { ok: false, message: "Cancelled." };
@@ -311,14 +315,14 @@ async function runSocketOrSwift(inputClient, ctx, spec) {
  * @param {{
  *   fetchFn?: typeof fetch,
  *   vision?: { analyze: (params: { pngPath: string, prompt: string, json?: boolean }) => Promise<{ text: string, provider: string }> },
- *   inputClient?: import("./input-socket-client.mjs").InputSocketClient
+ *   inputClient?: import("./input-socket-client.mjs").InputSocketClient | null
  * }} [options]
  * @returns {readonly import("../core/types.mjs").ActionHandler[]}
  */
 export function createScreenActions(options = {}) {
   const fetchFn = options.fetchFn ?? fetch;
   const vision = options.vision ?? new HybridVisionProvider({ fetchFn });
-  const inputClient = options.inputClient ?? defaultInputSocketClient;
+  const inputClient = options.inputClient ?? null;
 
   return [
     {

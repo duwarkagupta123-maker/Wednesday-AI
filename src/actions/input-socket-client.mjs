@@ -15,8 +15,12 @@ const RECONNECT_COOLDOWN_MS = 500;
 const MAX_LINE_BYTES = 64 * 1024;
 const PROTOCOL_VERSION = 1;
 
+const INPUT_GATED_COMMANDS = new Set(["click", "double_click", "drag", "move", "scroll"]);
+
 /**
  * Resolve default Wednesday Unix socket path.
+ * Uses `WEDNESDAY_INPUT_SOCKET` when explicitly configured, otherwise the fixed
+ * Application Support path for the live Lucky.app helper.
  * @returns {string}
  */
 export function getDefaultInputSocketPath() {
@@ -58,6 +62,14 @@ export class InputSocketClient {
   #tokenFn;
   /** @type {() => number} */
   #now;
+  /** @type {"active" | "paused" | "stopped"} */
+  #authoritativeState;
+  /** @type {number} */
+  #stateSeq = 0;
+  /** @type {boolean} */
+  #pausedByHelper = false;
+  /** @type {((event: { event: string, reason?: string }) => void)[]} */
+  #eventListeners = [];
   /** @type {net.Socket | null} */
   #socket = null;
   /** @type {Promise<void> | null} */
@@ -74,7 +86,12 @@ export class InputSocketClient {
   #pending = new Map();
 
   /**
-   * @param {{ socketPath?: string | (() => string), token?: string | (() => string), now?: () => number }} [options]
+   * @param {{
+   *   socketPath?: string | (() => string),
+   *   token?: string | (() => string),
+   *   now?: () => number,
+   *   defaultState?: "active" | "paused" | "stopped"
+   * }} [options]
    */
   constructor(options = {}) {
     this.#socketPathFn =
@@ -88,6 +105,80 @@ export class InputSocketClient {
       this.#tokenFn = () => fixed;
     }
     this.#now = options.now ?? (() => Date.now());
+    // Non-Skydive callers (CLI, MCP, VoiceDaemon, standalone ExecutionLoop) default to "active".
+    // SkydiveSession overrides this explicitly with setSessionState("paused" | "stopped" | "active").
+    this.#authoritativeState = options.defaultState ?? "active";
+  }
+
+  /**
+   * @returns {"active" | "paused" | "stopped"}
+   */
+  getAuthoritativeState() {
+    return this.#authoritativeState;
+  }
+
+  /**
+   * Subscribe to asynchronous server events (lines without an `id`, e.g. takeover `paused`).
+   * @param {(event: { event: string, reason?: string }) => void} listener
+   * @returns {() => void}
+   */
+  onEvent(listener) {
+    this.#eventListeners.push(listener);
+    return () => {
+      this.#eventListeners = this.#eventListeners.filter((fn) => fn !== listener);
+    };
+  }
+
+  /**
+   * Explicitly update per-connection session state (`active`, `paused`, `stopped`) and await ack if connected.
+   * @param {"active" | "paused" | "stopped"} nextState
+   * @returns {Promise<{ ok: boolean, message: string, fallback?: boolean }>}
+   */
+  async setSessionState(nextState) {
+    this.#authoritativeState = nextState;
+    if (nextState !== "paused") {
+      this.#pausedByHelper = false;
+    }
+    const socketPath = this.#socketPathFn();
+    if (!socketPath) {
+      return { ok: true, fallback: true, message: `Local state set to ${nextState}.` };
+    }
+    try {
+      await this.#ensureConnected(socketPath, { syncState: false });
+    } catch (err) {
+      return {
+        ok: true,
+        fallback: true,
+        message: err instanceof Error ? err.message : `Local state set to ${nextState}.`
+      };
+    }
+    return this.#sendStateUpdate(nextState);
+  }
+
+  /**
+   * Task-scoped resume for non-Skydive entry points (CLI command, MCP tools/call, daemon utterance).
+   * Explicitly sets active and awaits the helper ack once at task start without auto-resuming per command.
+   * @returns {Promise<{ ok: boolean, message: string, fallback?: boolean }>}
+   */
+  async ensureTaskActive() {
+    return this.setSessionState("active");
+  }
+
+  /**
+   * Send a best-effort `cancel_all` over the persistent connection (e.g. on interrupt).
+   * @returns {Promise<{ ok: boolean, message: string, fallback?: boolean }>}
+   */
+  async cancelAll() {
+    const socketPath = this.#socketPathFn();
+    if (!socketPath) {
+      return { ok: true, fallback: true, message: "No socket." };
+    }
+    try {
+      await this.#ensureConnected(socketPath);
+    } catch {
+      return { ok: true, fallback: true, message: "Socket unavailable." };
+    }
+    return this.#sendMultiplexed("cancel_all", {}, { timeoutMs: DEFAULT_TIMEOUT_MS, markSent: false });
   }
 
   /**
@@ -111,8 +202,11 @@ export class InputSocketClient {
     }
 
     try {
-      await this.#ensureConnected(socketPath);
+      await this.#awaitWithAbort(this.#ensureConnected(socketPath), signal);
     } catch (err) {
+      if (signal?.aborted) {
+        return { ok: false, fallback: false, aborted: true, message: "Cancelled." };
+      }
       return {
         ok: false,
         fallback: true,
@@ -124,8 +218,17 @@ export class InputSocketClient {
       return { ok: false, fallback: false, aborted: true, message: "Cancelled." };
     }
 
+    if (INPUT_GATED_COMMANDS.has(cmd) && (this.#pausedByHelper || this.#authoritativeState !== "active")) {
+      const reason =
+        this.#pausedByHelper || this.#authoritativeState === "paused" ? "session_paused" : "session_stopped";
+      return { ok: false, fallback: false, message: reason, data: { paused: reason === "session_paused" } };
+    }
+
     const timeoutMs = options.timeoutMs ?? (cmd === "drag" ? DRAG_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
-    return this.#sendMultiplexed(cmd, params, { signal, timeoutMs, markSent: true });
+    const enrichedParams = INPUT_GATED_COMMANDS.has(cmd)
+      ? { ...params, deadlineMs: params["deadlineMs"] ?? Date.now() + timeoutMs }
+      : params;
+    return this.#sendMultiplexed(cmd, enrichedParams, { signal, timeoutMs, markSent: true });
   }
 
   /**
@@ -136,10 +239,42 @@ export class InputSocketClient {
   }
 
   /**
+   * @template T
+   * @param {Promise<T>} promise
+   * @param {AbortSignal | undefined} signal
+   * @returns {Promise<T>}
+   */
+  #awaitWithAbort(promise, signal) {
+    if (!signal) {
+      return promise;
+    }
+    if (signal.aborted) {
+      return Promise.reject(new Error("Cancelled."));
+    }
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        reject(new Error("Cancelled."));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      promise.then(
+        (val) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(val);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        }
+      );
+    });
+  }
+
+  /**
    * @param {string} socketPath
+   * @param {{ syncState?: boolean }} [opts]
    * @returns {Promise<void>}
    */
-  async #ensureConnected(socketPath) {
+  async #ensureConnected(socketPath, opts = {}) {
     if (this.#socket && !this.#socket.destroyed && this.#handshakeDone) {
       return;
     }
@@ -154,7 +289,7 @@ export class InputSocketClient {
       throw new Error("Input socket does not exist.");
     }
 
-    this.#connectPromise = this.#connectAndHandshake(socketPath).finally(() => {
+    this.#connectPromise = this.#connectAndHandshake(socketPath, opts.syncState ?? true).finally(() => {
       this.#connectPromise = null;
     });
     return this.#connectPromise;
@@ -162,9 +297,10 @@ export class InputSocketClient {
 
   /**
    * @param {string} socketPath
+   * @param {boolean} syncState
    * @returns {Promise<void>}
    */
-  async #connectAndHandshake(socketPath) {
+  async #connectAndHandshake(socketPath, syncState) {
     await new Promise((resolve, reject) => {
       const sock = net.createConnection({ path: socketPath });
       sock.unref();
@@ -185,6 +321,7 @@ export class InputSocketClient {
         this.#socket = sock;
         this.#buffer = "";
         this.#handshakeDone = false;
+        this.#stateSeq = 0;
 
         sock.on("data", (chunk) => this.#onData(chunk));
         sock.on("error", (err) => this.#teardown(err.message));
@@ -195,6 +332,7 @@ export class InputSocketClient {
       });
     });
 
+    // Always re-read the token file on every connection attempt (token rotates on app restart).
     const token = this.#tokenFn ? this.#tokenFn() : resolveAuthToken(socketPath);
     const helloRes = await this.#sendMultiplexed(
       "hello",
@@ -208,6 +346,26 @@ export class InputSocketClient {
     }
     this.#handshakeDone = true;
     this.#lastFailureAt = 0;
+
+    if (syncState) {
+      const stateToSync = this.#pausedByHelper ? "paused" : this.#authoritativeState;
+      await this.#sendStateUpdate(stateToSync);
+    }
+  }
+
+  /**
+   * @param {"active" | "paused" | "stopped"} state
+   * @returns {Promise<{ ok: boolean, message: string, fallback?: boolean }>}
+   */
+  async #sendStateUpdate(state) {
+    this.#stateSeq += 1;
+    const seq = this.#stateSeq;
+    const res = await this.#sendMultiplexed(
+      "set_state",
+      { state, seq },
+      { timeoutMs: DEFAULT_TIMEOUT_MS, markSent: false }
+    );
+    return { ok: res.ok, message: res.message, fallback: res.fallback };
   }
 
   /**
@@ -344,6 +502,21 @@ export class InputSocketClient {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       return;
     }
+    // Server-to-client async event (no `id`), e.g. {"event":"paused","reason":"user_input"}
+    if (parsed.id === undefined && typeof parsed.event === "string") {
+      if (parsed.event === "paused") {
+        this.#pausedByHelper = true;
+        this.#authoritativeState = "paused";
+      }
+      for (const listener of this.#eventListeners) {
+        try {
+          listener(/** @type {{ event: string, reason?: string }} */ (parsed));
+        } catch {
+          // Listener errors must never disrupt socket reads.
+        }
+      }
+      return;
+    }
     const id = parsed.id;
     if (typeof id !== "number") {
       return;
@@ -355,11 +528,13 @@ export class InputSocketClient {
     clearTimeout(entry.timer);
     entry.cleanupAbort();
     this.#pending.delete(id);
+    const msg = typeof parsed.message === "string" ? parsed.message : parsed.ok ? "OK" : "Socket command failed.";
+    const isPaused = !parsed.ok && /^session_paused\b/i.test(msg);
     entry.resolve({
       ok: Boolean(parsed.ok),
       fallback: false,
-      message: typeof parsed.message === "string" ? parsed.message : parsed.ok ? "OK" : "Socket command failed.",
-      data: parsed.data
+      message: msg,
+      data: isPaused ? { ...(typeof parsed.data === "object" && parsed.data ? parsed.data : {}), paused: true } : parsed.data
     });
   }
 
@@ -368,6 +543,7 @@ export class InputSocketClient {
    */
   #teardown(reason) {
     this.#handshakeDone = false;
+    this.#stateSeq = 0;
     this.#buffer = "";
     const sock = this.#socket;
     this.#socket = null;

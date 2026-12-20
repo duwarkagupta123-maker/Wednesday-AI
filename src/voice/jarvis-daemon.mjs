@@ -83,6 +83,8 @@ export class JarvisDaemon {
   #nowMs;
   /** @type {number} */
   #followUpMs;
+  /** @type {import("../actions/input-socket-client.mjs").InputSocketClient | null} */
+  #inputClient;
   /** @type {boolean} */
   #running = false;
   /** @type {number} */
@@ -99,7 +101,8 @@ export class JarvisDaemon {
    *   wakeWords?: readonly string[],
    *   orbNotifier?: import("./orb-state.mjs").OrbNotifier,
    *   nowMs?: () => number,
-   *   followUpMs?: number
+   *   followUpMs?: number,
+   *   inputClient?: import("../actions/input-socket-client.mjs").InputSocketClient | null
    * }} deps
    */
   constructor({
@@ -110,7 +113,8 @@ export class JarvisDaemon {
     wakeWords = DEFAULT_WAKE_WORDS,
     orbNotifier = () => {},
     nowMs = () => Date.now(),
-    followUpMs = DEFAULT_FOLLOW_UP_MS
+    followUpMs = DEFAULT_FOLLOW_UP_MS,
+    inputClient = null
   }) {
     this.#assistant = assistant;
     this.#listener = listener;
@@ -119,6 +123,7 @@ export class JarvisDaemon {
     this.#wakeWords = wakeWords;
     this.#notifyOrb = orbNotifier;
     this.#nowMs = nowMs;
+    this.#inputClient = inputClient;
     const envFollowUp = Number(process.env["LUCKY_FOLLOW_UP_MS"] ?? process.env["WEDNESDAY_FOLLOW_UP_MS"]);
     this.#followUpMs =
       followUpMs !== DEFAULT_FOLLOW_UP_MS
@@ -194,6 +199,7 @@ export class JarvisDaemon {
     }
 
     this.#notifyOrb("thinking", command);
+    await this.#inputClient?.ensureTaskActive();
     const orchStart = performance.now();
     const results = await this.#assistant.handleInput(command);
     const orchestrateMs = Math.round(performance.now() - orchStart);

@@ -17,7 +17,7 @@
     "jarvis:setup": "node scripts/setup-jarvis.mjs",
     "app:build": "node scripts/build-app.mjs",
     "mcp": "node src/mcp/server.mjs",
-    "test": "node --test tests/**/*.test.mjs",
+    "test": "WEDNESDAY_INPUT_SOCKET=/tmp/wednesday-nonexistent-test-input.sock node --import ./tests/support/no-prod-socket.mjs --test tests/**/*.test.mjs",
     "lint": "node scripts/lint.mjs",
     "typecheck": "node scripts/typecheck.mjs",
     "security": "node scripts/security-check.mjs",

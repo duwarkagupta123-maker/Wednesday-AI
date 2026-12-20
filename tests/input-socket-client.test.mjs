@@ -2,7 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { InputSocketClient, getDefaultInputSocketPath } from "../src/actions/input-socket-client.mjs";
 import { createScreenActions } from "../src/actions/screen-actions.mjs";
@@ -42,6 +42,8 @@ describe("InputSocketClient (Wednesday UDS)", () => {
     process.env["WEDNESDAY_INPUT_SOCKET"] = "/tmp/wednesday-custom-test.sock";
     try {
       assert.equal(getDefaultInputSocketPath(), "/tmp/wednesday-custom-test.sock");
+      delete process.env["WEDNESDAY_INPUT_SOCKET"];
+      assert.equal(getDefaultInputSocketPath(), join(homedir(), "Library", "Application Support", "Wednesday", "input.sock"));
     } finally {
       if (prev === undefined) {
         delete process.env["WEDNESDAY_INPUT_SOCKET"];
@@ -63,6 +65,10 @@ describe("InputSocketClient (Wednesday UDS)", () => {
         assert.equal(msg.params["protocol"], 1);
         assert.equal(msg.params["token"], "secret-tok");
         socket.write(`${JSON.stringify({ id: msg.id, ok: true, message: "hello" })}\n`);
+        return;
+      }
+      if (msg.cmd === "set_state") {
+        socket.write(`${JSON.stringify({ id: msg.id, ok: true, data: msg.params })}\n`);
         return;
       }
       if (msg.cmd === "mouse_position") {
@@ -179,7 +185,7 @@ describe("InputSocketClient (Wednesday UDS)", () => {
     // 3) Post-send timeout -> must NOT fall back to swift -e
     const slowSock = join(dir, "slow.sock");
     const slowServer = await startMockServer(slowSock, (msg, socket) => {
-      if (msg.cmd === "hello") {
+      if (msg.cmd === "hello" || msg.cmd === "set_state") {
         socket.write(`${JSON.stringify({ id: msg.id, ok: true, message: "ok" })}\n`);
       }
       // Intentionally do not reply to "click"
@@ -201,7 +207,7 @@ describe("InputSocketClient (Wednesday UDS)", () => {
 
     const errSock = join(dir, "err.sock");
     const errServer = await startMockServer(errSock, (msg, socket) => {
-      if (msg.cmd === "hello") {
+      if (msg.cmd === "hello" || msg.cmd === "set_state") {
         socket.write(`${JSON.stringify({ id: msg.id, ok: true, message: "ok" })}\n`);
       } else {
         socket.write(`${JSON.stringify({ id: msg.id, ok: false, message: "accessibility_not_granted" })}\n`);
@@ -239,7 +245,7 @@ describe("InputSocketClient (Wednesday UDS)", () => {
 
     const server = await startMockServer(sockPath, (msg, socket) => {
       cmds.push(msg.cmd);
-      if (msg.cmd === "hello") {
+      if (msg.cmd === "hello" || msg.cmd === "set_state") {
         socket.write(`${JSON.stringify({ id: msg.id, ok: true, message: "ok" })}\n`);
       }
     });
@@ -282,6 +288,29 @@ describe("InputSocketClient (Wednesday UDS)", () => {
       );
       assert.equal(preRes.ok, false);
       assert.equal(swiftCalls, 0);
+
+      // Aborting during slow/stalled set_state interrupts wait immediately (<300ms) and never sends click
+      const stallSock = join(dir, "stall-state.sock");
+      /** @type {string[]} */
+      const stallCmds = [];
+      const stallServer = await startMockServer(stallSock, (msg, socket) => {
+        stallCmds.push(msg.cmd);
+        if (msg.cmd === "hello") {
+          socket.write(`${JSON.stringify({ id: msg.id, ok: true, message: "ok" })}\n`);
+        }
+        // Intentionally stall set_state
+      });
+      const stallClient = new InputSocketClient({ socketPath: stallSock, token: "t" });
+      const stallAbort = new AbortController();
+      const t0 = Date.now();
+      setTimeout(() => stallAbort.abort(), 15);
+      const stallRes = await stallClient.request("click", { x: 10, y: 10 }, { signal: stallAbort.signal });
+      const elapsed = Date.now() - t0;
+      assert.equal(stallRes.aborted, true);
+      assert.ok(elapsed < 400, `Expected quick abort during set_state, got ${elapsed}ms`);
+      assert.equal(stallCmds.includes("click"), false);
+      stallClient.close();
+      await new Promise((r) => stallServer.close(r));
     } finally {
       client.close();
       await new Promise((r) => server.close(r));
@@ -322,6 +351,134 @@ describe("InputSocketClient (Wednesday UDS)", () => {
     } finally {
       client.close();
       await new Promise((r) => server.close(r));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("routes id-less paused event without breaking pending requests and resumes only on explicit ensureTaskActive", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "wed-evt-"));
+    const sockPath = join(dir, "evt.sock");
+    let tokenVal = "tok-1";
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(join(dir, "input.token"), tokenVal, { mode: 0o600 });
+
+    const server = await startMockServer(sockPath, (msg, socket) => {
+      if (msg.cmd === "hello") {
+        const ok = msg.params["token"] === tokenVal;
+        socket.write(`${JSON.stringify({ id: msg.id, ok, message: ok ? "hello" : "unauthorized" })}\n`);
+        return;
+      }
+      if (msg.cmd === "set_state") {
+        socket.write(`${JSON.stringify({ id: msg.id, ok: true, data: msg.params })}\n`);
+        return;
+      }
+      if (msg.cmd === "mouse_position") {
+        // Emit an id-less async event right before replying to the pending request
+        socket.write(`${JSON.stringify({ event: "paused", reason: "user_input" })}\n`);
+        socket.write(`${JSON.stringify({ id: msg.id, ok: true, data: { x: 7, y: 8 } })}\n`);
+        return;
+      }
+      socket.write(`${JSON.stringify({ id: msg.id, ok: true, data: {} })}\n`);
+    });
+
+    const client = new InputSocketClient({ socketPath: sockPath });
+    /** @type {{ event: string, reason?: string }[]} */
+    const seenEvents = [];
+    client.onEvent((ev) => seenEvents.push(ev));
+
+    try {
+      const posRes = await client.request("mouse_position", {});
+      assert.equal(posRes.ok, true);
+      assert.deepEqual(posRes.data, { x: 7, y: 8 });
+      assert.deepEqual(seenEvents, [{ event: "paused", reason: "user_input" }]);
+
+      // Subsequent input command must be rejected locally as session_paused (no auto-resume!)
+      const blockedMove = await client.request("move", { x: 10, y: 20 });
+      assert.equal(blockedMove.ok, false);
+      assert.equal(blockedMove.fallback, false);
+      assert.equal(blockedMove.message, "session_paused");
+
+      // Explicit task-scoped resume succeeds
+      const resumed = await client.ensureTaskActive();
+      assert.equal(resumed.ok, true);
+      const okMove = await client.request("move", { x: 10, y: 20 });
+      assert.equal(okMove.ok, true);
+
+      // Rotate token file on disk and close client -> reconnect re-reads rotated token
+      client.close();
+      tokenVal = "tok-2-rotated";
+      writeFileSync(join(dir, "input.token"), tokenVal, { mode: 0o600 });
+      const afterRotate = await client.request("mouse_position", {});
+      assert.equal(afterRotate.ok, true);
+    } finally {
+      client.close();
+      await new Promise((r) => server.close(r));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces global production-socket tripwire and isolates uninjected callers from live sockets", async () => {
+    const { PRODUCTION_INPUT_SOCKET_PATH } = await import("./support/no-prod-socket.mjs");
+    assert.throws(
+      () => net.createConnection(PRODUCTION_INPUT_SOCKET_PATH),
+      /TEST ISOLATION VIOLATION/
+    );
+
+    const dir = mkdtempSync(join(tmpdir(), "wed-guard-"));
+    const liveSock = join(dir, "input.sock");
+    let socketConnections = 0;
+    const liveServer = net.createServer((socket) => {
+      socketConnections += 1;
+      socket.on("data", (chunk) => {
+        const lines = chunk.toString("utf8").split("\n").filter(Boolean);
+        for (const l of lines) {
+          const msg = JSON.parse(l);
+          socket.write(`${JSON.stringify({ id: msg.id, ok: true, data: {} })}\n`);
+        }
+      });
+    });
+    await new Promise((resolve) => liveServer.listen(liveSock, resolve));
+
+    const prevEnv = process.env["WEDNESDAY_INPUT_SOCKET"];
+    process.env["WEDNESDAY_INPUT_SOCKET"] = liveSock;
+    try {
+      const swiftCalls = [];
+      const mockRun = async (cmd, args) => {
+        swiftCalls.push({ cmd, args });
+        if (cmd === "swift" && String(args?.[1] ?? "").includes("CGDisplayBounds")) {
+          return { code: 0, stdout: "0:0,0,1440x900@2.0\n", stderr: "" };
+        }
+        return { code: 0, stdout: "10,20", stderr: "" };
+      };
+
+      const registry = new ActionRegistry();
+      for (const h of createScreenActions()) {
+        registry.register(h);
+      }
+      const loop = new ExecutionLoop({
+        registry,
+        safetyGuard: new SafetyGuard(async () => true),
+        runCommand: mockRun
+      });
+
+      const moveRes = await loop.executeIntent({ action: "move_pointer", params: { x: 10, y: 20 } });
+      const clickRes = await loop.executeIntent({ action: "click_at", params: { x: 15, y: 25 } });
+      const posRes = await loop.executeIntent({ action: "mouse_position", params: {} });
+      const displays = await new SkydiveScreenContext({ runCommand: mockRun }).getDisplays();
+
+      assert.equal(moveRes.ok, true);
+      assert.equal(clickRes.ok, true);
+      assert.equal(posRes.ok, true);
+      assert.equal(displays.length, 1);
+      assert.equal(socketConnections, 0, "uninjected unit tests must never open socket connections");
+      assert.ok(swiftCalls.length >= 4);
+    } finally {
+      if (prevEnv === undefined) {
+        delete process.env["WEDNESDAY_INPUT_SOCKET"];
+      } else {
+        process.env["WEDNESDAY_INPUT_SOCKET"] = prevEnv;
+      }
+      await new Promise((r) => liveServer.close(r));
       rmSync(dir, { recursive: true, force: true });
     }
   });

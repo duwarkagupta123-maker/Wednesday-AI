@@ -15,6 +15,7 @@ import { SafetyGuard } from "../core/safety-guard.mjs";
 import { createSystemCommandRunner } from "../core/command-runner.mjs";
 import { createMacosActions } from "../actions/macos-actions.mjs";
 import { createScreenActions } from "../actions/screen-actions.mjs";
+import { defaultInputSocketClient } from "../actions/input-socket-client.mjs";
 import { createScreenAgentAction } from "../actions/screen-agent.mjs";
 import { createMemoryActions } from "../actions/memory-actions.mjs";
 import { createMediaActions } from "../actions/media-actions.mjs";
@@ -39,7 +40,7 @@ async function main() {
   const registry = new ActionRegistry();
   for (const handler of [
     ...createMacosActions(),
-    ...createScreenActions(),
+    ...createScreenActions({ inputClient: defaultInputSocketClient }),
     createScreenAgentAction(),
     ...createMemoryActions(memoryStore),
     ...createMediaActions()
@@ -54,7 +55,7 @@ async function main() {
     actions: registry.list(),
     getMemoryContext
   });
-  const screenContext = new SkydiveScreenContext({ runCommand });
+  const screenContext = new SkydiveScreenContext({ runCommand, inputClient: defaultInputSocketClient });
 
   let stopped = false;
 
@@ -64,6 +65,7 @@ async function main() {
     safetyGuard,
     runCommand,
     screenContext,
+    inputClient: defaultInputSocketClient,
     getMemoryContext,
     onEvent: (event) => {
       if (!stopped || event["state"] === "idle") {

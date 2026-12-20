@@ -33,11 +33,22 @@ export class ResultVerifier {
    *   result: import("../core/types.mjs").ActionResult,
    *   failureCounts: Map<string, number>
    * }} step
-   * @returns {{ ok: boolean, shouldReplan: boolean, repeatedFailure: boolean }}
+   * @returns {{ ok: boolean, shouldReplan: boolean, repeatedFailure: boolean, paused?: boolean }}
    */
   verifyStep({ intent, result, failureCounts }) {
     if (result.ok) {
-      return { ok: true, shouldReplan: false, repeatedFailure: false };
+      return { ok: true, shouldReplan: false, repeatedFailure: false, paused: false };
+    }
+    const isPaused =
+      (result.data && typeof result.data === "object" && /** @type {{ paused?: unknown }} */ (result.data).paused === true) ||
+      /^session_paused\b/i.test(result.message);
+    if (isPaused) {
+      return {
+        ok: false,
+        shouldReplan: false,
+        repeatedFailure: false,
+        paused: true
+      };
     }
     const sig = this.signature(intent);
     const nextCount = (failureCounts.get(sig) ?? 0) + 1;
@@ -47,7 +58,8 @@ export class ResultVerifier {
     return {
       ok: false,
       shouldReplan: !repeatedFailure,
-      repeatedFailure
+      repeatedFailure,
+      paused: false
     };
   }
 
