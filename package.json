@@ -12,6 +12,7 @@
   "scripts": {
     "start": "node src/cli.mjs",
     "lucky": "node src/cli.mjs --jarvis",
+    "doctor": "node src/cli.mjs --doctor",
     "jarvis": "node src/cli.mjs --jarvis",
     "jarvis:setup": "node scripts/setup-jarvis.mjs",
     "app:build": "node scripts/build-app.mjs",

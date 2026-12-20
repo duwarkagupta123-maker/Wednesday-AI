@@ -26,6 +26,7 @@ import { detectVoiceCapabilities } from "./voice/voice-capabilities.mjs";
 import { showMacosConfirmDialog, showMacosNotification } from "./voice/popup.mjs";
 import { JarvisDaemon } from "./voice/jarvis-daemon.mjs";
 import { createFileOrbNotifier } from "./voice/orb-state.mjs";
+import { runDoctor } from "./core/doctor.mjs";
 
 /**
  * Print available commands and examples.
@@ -137,6 +138,7 @@ function parseCliArgs(argv) {
     voice: flags.has("--voice") || flags.has("--mic"),
     popup: flags.has("--popup"),
     jarvis: flags.has("--jarvis"),
+    doctor: flags.has("--doctor"),
     guiConfirm: flags.has("--gui-confirm"),
     commandText: textParts.join(" ").trim()
   };
@@ -155,6 +157,15 @@ async function main() {
   const speaker = new MacosSpeaker(runCommand);
   const listener = new VoiceListener(runCommand);
   let speakEnabled = args.speak;
+
+  if (args.doctor) {
+    const report = await runDoctor(runCommand);
+    for (const c of report.checks) {
+      console.log(`${c.ok ? "[OK]" : "[WARN]"} ${c.name}: ${c.detail}`);
+    }
+    rl.close();
+    process.exit(report.ok ? 0 : 1);
+  }
 
   if (args.jarvis) {
     rl.close();

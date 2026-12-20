@@ -155,4 +155,17 @@ describe("MediaActions", () => {
     assert.equal(calls[0]?.cmd, "osascript");
     assert.match(calls[0]?.args[1] ?? "", /Spotify/);
   });
+
+  it("plays Spotify directly when LLM passes 'play song' or 'play a song' as query", async () => {
+    const { assistant, calls } = createMediaHarness();
+    const res1 = await assistant.executeIntent({ action: "play_spotify", params: { query: "play song" } });
+    assert.equal(res1.ok, true);
+    assert.equal(res1.message, "Playing Spotify.");
+    assert.deepEqual(calls[0], { cmd: "open", args: ["-a", "Spotify"] });
+    assert.match(calls[1]?.args[1] ?? "", /tell application "Spotify" to play/);
+
+    const res2 = await assistant.executeIntent({ action: "play_spotify", params: { query: "play a song" } });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.message, "Playing Spotify.");
+  });
 });

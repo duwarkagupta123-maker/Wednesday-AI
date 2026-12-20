@@ -4,6 +4,7 @@
  * Accessibility elements first, maps Retina/multi-monitor coordinates, and verifies actions.
  * @module skydive/screen-stream
  */
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -24,6 +25,8 @@ export class SkydiveScreenContext {
   #liveFramePath;
   /** @type {number} */
   #lastAnalyzedMtimeMs = 0;
+  /** @type {string} */
+  #lastFrameHash = "";
   /** @type {string} */
   #lastWindowKey = "";
   /** @type {string} */
@@ -245,11 +248,20 @@ export class SkydiveScreenContext {
       }
     }
 
-    // Avoid redundant Vision API calls if frame and window have not changed
+    // Avoid redundant Vision API calls if frame bytes/mtime and window have not changed
+    let frameHash = "";
+    if (source === "screen_capture_kit" && framePath) {
+      try {
+        frameHash = createHash("sha256").update(readFileSync(framePath)).digest("hex");
+      } catch {
+        frameHash = "";
+      }
+    }
+
     if (
       source === "screen_capture_kit" &&
       !options.forceAnalyze &&
-      frameMtimeMs === this.#lastAnalyzedMtimeMs &&
+      (frameMtimeMs === this.#lastAnalyzedMtimeMs || (frameHash && frameHash === this.#lastFrameHash)) &&
       windowKey === this.#lastWindowKey &&
       this.#lastSummary
     ) {
@@ -307,6 +319,7 @@ export class SkydiveScreenContext {
 
       const changed = summary !== this.#lastSummary || windowKey !== this.#lastWindowKey;
       this.#lastAnalyzedMtimeMs = frameMtimeMs || Date.now();
+      this.#lastFrameHash = frameHash;
       this.#lastWindowKey = windowKey;
       this.#lastSummary = summary;
 
@@ -411,6 +424,7 @@ export class SkydiveScreenContext {
    */
   cleanup() {
     this.#lastAnalyzedMtimeMs = 0;
+    this.#lastFrameHash = "";
     this.#lastWindowKey = "";
     this.#lastSummary = "";
     if (existsSync(this.#liveFramePath)) {

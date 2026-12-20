@@ -5,8 +5,8 @@ import { SafetyGuard } from "../src/core/safety-guard.mjs";
 import { ChatHistory } from "../src/core/chat-history.mjs";
 import { buildSystemPrompt } from "../src/brain/prompt-builder.mjs";
 import { LocalRuleBrain } from "../src/brain/local-rule-brain.mjs";
-import { LuckySession, needsScreenAssistance } from "../src/index.mjs";
-import { mkdtempSync, rmSync } from "node:fs";
+import { LuckySession, needsScreenAssistance, matchInstantCommand, runDoctor, SkydiveScreenContext } from "../src/index.mjs";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -113,5 +113,111 @@ describe("Phase 3 & 4 — Lucky Identity & Unified Screen-Assistance Routing", (
     assert.equal(needsScreenAssistance("Open VS Code", [{ action: "open_app", params: { app: "VS Code" } }]), false);
     assert.equal(needsScreenAssistance("Lucky, look at my screen", []), true);
     assert.equal(needsScreenAssistance("click submit", [{ action: "click_at", params: { x: 10, y: 20 } }]), true);
+  });
+
+  it("matches zero-model instant commands and skips LLM planning in LuckySession", async () => {
+    const tab = matchInstantCommand("Lucky, next tab");
+    assert.deepEqual(tab, { action: "press_key", params: { key: "ctrl+tab" }, rawText: "Lucky, next tab" });
+    assert.equal(matchInstantCommand("scroll down and open chrome"), null);
+
+    let brainCalls = 0;
+    const executed = [];
+    const registry = new ActionRegistry();
+    registry.register({
+      name: "press_key",
+      description: "Press key",
+      riskLevel: "safe",
+      async execute(params) {
+        executed.push({ action: "press_key", params });
+        return { ok: true, message: `Pressed ${params.key}.` };
+      }
+    });
+    registry.register({
+      name: "scroll_screen",
+      description: "Scroll",
+      riskLevel: "safe",
+      async execute(params) {
+        executed.push({ action: "scroll_screen", params });
+        return { ok: true, message: `Scrolled ${params.direction}.` };
+      }
+    });
+
+    const session = new LuckySession({
+      brain: {
+        name: "mock-llm",
+        async parse() {
+          brainCalls += 1;
+          return [];
+        }
+      },
+      registry,
+      safetyGuard: new SafetyGuard(async () => true),
+      runCommand: async () => ({ code: 0, stdout: "", stderr: "" }),
+      screenContext: { async observe() { return { ok: true, activeApp: "", windowTitle: "", summary: "", screenMs: 0 }; } }
+    });
+
+    session.start();
+    const r1 = await session.handleUserInput("next tab");
+    const r2 = await session.handleUserInput("scroll down 6");
+    const r3 = await session.handleUserInput("a little more");
+
+    assert.equal(brainCalls, 0);
+    assert.equal(r1.ok, true);
+    assert.equal(r1.metrics.planMs, 0);
+    assert.equal(r2.ok, true);
+    assert.equal(r3.ok, true);
+    assert.deepEqual(executed[1], { action: "scroll_screen", params: { direction: "down", amount: 6 } });
+    assert.deepEqual(executed[2], { action: "scroll_screen", params: { direction: "down", amount: 3 } });
+  });
+
+  it("skips redundant Vision calls when frame bytes SHA-256 are unchanged despite a newer mtime", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "lucky-hash-"));
+    const livePath = join(dir, "frame.png");
+    writeFileSync(livePath, "IDENTICAL_PNG_BYTES");
+    let visionCalls = 0;
+
+    try {
+      const ctx = new SkydiveScreenContext({
+        liveFramePath: livePath,
+        vision: {
+          name: "mock-vision",
+          async analyze() {
+            visionCalls += 1;
+            return { text: "Same screen", provider: "mock-vision" };
+          }
+        },
+        runCommand: async () => ({ code: 0, stdout: "Code|app.mjs", stderr: "" })
+      });
+
+      const first = await ctx.observe();
+      assert.equal(first.provider, "mock-vision");
+      assert.equal(visionCalls, 1);
+
+      // Rewrite same bytes with a newer mtime
+      writeFileSync(livePath, "IDENTICAL_PNG_BYTES");
+      const future = new Date(Date.now() + 5000);
+      utimesSync(livePath, future, future);
+
+      const second = await ctx.observe();
+      assert.equal(second.provider, "cached-frame");
+      assert.equal(visionCalls, 1);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("runs readiness doctor diagnostics cleanly", async () => {
+    const report = await runDoctor(
+      async (_cmd, args) => ({
+        code: args[0] === "rec" ? 0 : 1,
+        stdout: args[0] === "rec" ? "/opt/homebrew/bin/rec" : "",
+        stderr: ""
+      }),
+      { env: { GEMINI_API_KEY: "test-key" } }
+    );
+    assert.equal(report.ok, false);
+    assert.ok(report.checks.some((c) => c.name.includes("Voice STT") && c.ok));
+    assert.ok(report.checks.some((c) => c.name.includes("Cloud AI") && c.ok));
+    assert.ok(report.problems.some((p) => p.includes("Whisper")));
   });
 });

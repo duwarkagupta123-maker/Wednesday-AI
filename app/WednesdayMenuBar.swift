@@ -1495,6 +1495,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   private var isManualOrbActive = false
   private var isVoiceBusy = false
   private var isInterrupted = false
+  private var lastEscPressAt: Date?
   private var activeProcess: Process?
   private var activeSayProcess: Process?
   private lazy var projectRoot: String = resolveProjectRoot()
@@ -1571,15 +1572,24 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
 
     NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
       guard let self = self else { return }
-      if event.keyCode == 53 && (self.isManualOrbActive || self.isVoiceBusy || self.isSkydiveActive) {
-        DispatchQueue.main.async {
-          if self.isSkydiveActive {
-            self.stopSkydiveMode()
-          } else {
-            self.cancelCurrentActivity()
+      if event.keyCode == 53 {
+        let now = Date()
+        let isDoubleEsc = self.lastEscPressAt.map { now.timeIntervalSince($0) <= 0.6 } ?? false
+        self.lastEscPressAt = now
+        if isDoubleEsc || self.isManualOrbActive || self.isVoiceBusy || self.isSkydiveActive {
+          DispatchQueue.main.async {
+            if isDoubleEsc {
+              self.syncScreenAssistance(active: false)
+              self.stopSkydiveMode()
+              self.cancelCurrentActivity()
+            } else if self.isSkydiveActive {
+              self.stopSkydiveMode()
+            } else {
+              self.cancelCurrentActivity()
+            }
           }
+          return
         }
-        return
       }
       if self.isSkydiveActive && !self.isSkydivePaused && self.isSkydiveAgentControlling {
         DispatchQueue.main.async {

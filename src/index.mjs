@@ -38,6 +38,8 @@ export { EmbeddingService, cosineSimilarity } from "./memory/embedding-service.m
 export { MemoryRetriever } from "./memory/memory-retriever.mjs";
 export { MemoryManager } from "./memory/memory-manager.mjs";
 export { LocalRuleBrain } from "./brain/local-rule-brain.mjs";
+export { matchInstantCommand } from "./brain/instant-commands.mjs";
+export { runDoctor } from "./core/doctor.mjs";
 export { GeminiBrain } from "./brain/gemini-brain.mjs";
 export { OllamaBrain } from "./brain/ollama-brain.mjs";
 export { ModelConfiguration, DEFAULT_ROLE_SPECS } from "./brain/model-config.mjs";

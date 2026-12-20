@@ -8,13 +8,20 @@ import { join } from "node:path";
 
 const GENERIC_QUERIES = new Set([
   "",
+  "play",
+  "resume",
   "something",
   "music",
   "song",
   "songs",
   "gaana",
+  "gana",
   "anything",
   "a song",
+  "any song",
+  "some song",
+  "this song",
+  "the song",
   "some music",
   "my music"
 ]);
@@ -55,7 +62,11 @@ function pickQuery(params, keys) {
  * @returns {string}
  */
 function normalizeMediaQuery(query) {
-  return query.replace(/^(?:some|a|the)\s+/i, "").trim();
+  return query
+    .replace(/^(?:please\s+)?(?:play|resume|start|chala(?:o)?)\s+/i, "")
+    .replace(/^(?:some|a|an|the|my|any)\s+/i, "")
+    .replace(/\s+(?:on|in)\s+spotify$/i, "")
+    .trim();
 }
 
 /**
@@ -128,24 +139,60 @@ async function findTopSpotifyUri(query, fetchFn) {
     }
   }
 
-  const searchUrl = `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:open.spotify.com ${query}`)}`;
-  try {
-    const res = await fetchFn(searchUrl, {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
-      },
-      signal: AbortSignal.timeout(4500)
-    });
-    if (!res.ok) {
-      return null;
+  const searchUrls = [
+    `https://html.duckduckgo.com/html/?q=${encodeURIComponent(`site:open.spotify.com ${query}`)}`,
+    `https://www.bing.com/search?q=${encodeURIComponent(`site:open.spotify.com/track ${query}`)}`
+  ];
+  for (const searchUrl of searchUrls) {
+    try {
+      const res = await fetchFn(searchUrl, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+        },
+        signal: AbortSignal.timeout(4500)
+      });
+      if (!res.ok) {
+        continue;
+      }
+      const html = await res.text();
+      const match = html.match(/open\.spotify\.com\/(track|artist|playlist|album)\/([A-Za-z0-9]{22})/);
+      if (match?.[1] && match?.[2]) {
+        return `spotify:${match[1]}:${match[2]}`;
+      }
+    } catch {
+      // Try next search engine.
     }
-    const html = await res.text();
-    const match = html.match(/open\.spotify\.com\/(track|artist|playlist|album)\/([A-Za-z0-9]{22})/);
-    return match?.[1] && match?.[2] ? `spotify:${match[1]}:${match[2]}` : null;
-  } catch {
-    return null;
   }
+  return null;
+}
+
+/**
+ * Attempt to start the top result after opening spotify:search:<query> using macOS Accessibility/UI.
+ * @param {import("../core/types.mjs").CommandRunner} runCommand
+ */
+async function tryPlaySpotifySearchResult(runCommand) {
+  const script = [
+    'tell application "Spotify" to activate',
+    "delay 1.1",
+    'tell application "System Events"',
+    '  tell process "Spotify"',
+    "    try",
+    '      set playBtns to (entire contents of front window whose (role is "AXButton" and (description contains "Play" or title contains "Play")))',
+    "      if (count of playBtns) > 0 then",
+    "        click item 1 of playBtns",
+    "        delay 0.5",
+    "        return",
+    "      end if",
+    "    end try",
+    "    try",
+    "      key code 36",
+    "      delay 0.5",
+    "    end try",
+    "  end tell",
+    "end tell"
+  ].join("\n");
+  await runCommand("osascript", ["-e", script], 8000);
 }
 
 /**
@@ -218,8 +265,10 @@ export function createMediaActions(options = {}) {
       async execute(params, ctx) {
         const rawQuery = pickQuery(params, ["query", "song", "track", "artist", "topic", "text"]);
         const lowerRaw = rawQuery.toLowerCase();
+        const query = normalizeMediaQuery(rawQuery);
+        const lowerQuery = query.toLowerCase();
 
-        if (NEXT_TRACK_QUERIES.has(lowerRaw)) {
+        if (NEXT_TRACK_QUERIES.has(lowerRaw) || NEXT_TRACK_QUERIES.has(lowerQuery)) {
           const openOut = await ctx.runCommand("open", ["-a", "Spotify"]);
           if (openOut.code !== 0) {
             return { ok: false, message: openOut.stderr || "Spotify is not installed." };
@@ -251,8 +300,7 @@ export function createMediaActions(options = {}) {
               };
         }
 
-        const query = normalizeMediaQuery(rawQuery);
-        if (GENERIC_QUERIES.has(lowerRaw) || GENERIC_QUERIES.has(query.toLowerCase())) {
+        if (GENERIC_QUERIES.has(lowerRaw) || GENERIC_QUERIES.has(lowerQuery)) {
           const openOut = await ctx.runCommand("open", ["-a", "Spotify"]);
           if (openOut.code !== 0) {
             return { ok: false, message: openOut.stderr || "Spotify is not installed." };
@@ -304,9 +352,14 @@ export function createMediaActions(options = {}) {
           return { ok: false, message: searchOut.stderr || "Unable to open Spotify search." };
         }
 
+        await tryPlaySpotifySearchResult(ctx.runCommand);
         const status = await verifySpotifyPlayback(ctx.runCommand);
         if (status.playing) {
-          return { ok: true, message: `Playing ${query} on Spotify.`, data: { uri: searchUri, ...status } };
+          return {
+            ok: true,
+            message: status.track ? `Playing ${status.track} on Spotify.` : `Playing ${query} on Spotify.`,
+            data: { uri: searchUri, ...status }
+          };
         }
 
         return {

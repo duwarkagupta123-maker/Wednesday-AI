@@ -6,6 +6,7 @@
  */
 import { extractPreliminarySafeIntent } from "./voice-stream.mjs";
 import { SkydiveTaskController } from "./task-controller.mjs";
+import { matchInstantCommand } from "../brain/instant-commands.mjs";
 
 /**
  * @typedef {"idle" | "listening" | "understanding" | "planning" | "acting" | "verifying" | "waiting_approval" | "paused" | "interrupted" | "error"} SkydiveState
@@ -89,6 +90,8 @@ export class SkydiveSession {
   #completedPreliminary = new Set();
   /** @type {string | null} */
   #inFlightPreliminaryKey = null;
+  /** @type {{ direction: string, amount: number, atMs: number } | null} */
+  #lastScroll = null;
 
   /**
    * @param {{
@@ -351,11 +354,12 @@ export class SkydiveSession {
       });
 
       const planStart = performance.now();
+      const instant = matchInstantCommand(clean, { lastScroll: this.#lastScroll });
       const contextualPrompt = obs.summary
         ? `[Live Screen: ${obs.activeApp} - ${obs.windowTitle}] ${obs.summary}\nUser request: ${clean}`
         : clean;
-      const intents = await this.#brain.parse(contextualPrompt);
-      const planMs = Math.round(performance.now() - planStart);
+      const intents = instant ? [instant] : await this.#brain.parse(contextualPrompt);
+      const planMs = instant ? 0 : Math.round(performance.now() - planStart);
 
       if (!this.#taskController.isCurrent(taskId, signal) || this.#paused || this.#stopped) {
         return { ok: false, stale: true, taskId, message: "Cancelled.", results: [], metrics: {} };
@@ -490,6 +494,14 @@ export class SkydiveSession {
             });
             continue;
           }
+        }
+
+        if (intent.action === "scroll_screen" && res.ok) {
+          this.#lastScroll = {
+            direction: String(intent.params?.["direction"] ?? "down"),
+            amount: Number(intent.params?.["amount"] ?? 5),
+            atMs: Date.now()
+          };
         }
 
         completedSteps.push(intent.action);
