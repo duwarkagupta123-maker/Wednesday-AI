@@ -33,7 +33,7 @@ const SHORTCUT_RULES = Object.freeze([
 export function matchInstantCommand(input, state = {}) {
   const clean = input
     .trim()
-    .replace(/^(?:hey\s+(?:lucky|jarvis)|lucky|jarvis|please)[,\s]+/i, "")
+    .replace(/^(?:(?:hey|ok(?:ay)?)\s+(?:lucky|wednesday|jarvis)|lucky|wednesday|wensday|whensday|jarvis|please)[,\s]+/i, "")
     .replace(/\s+please[.!]*$/i, "")
     .replace(/[.!]+$/, "")
     .trim();

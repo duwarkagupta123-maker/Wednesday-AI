@@ -50,4 +50,22 @@ export class ResultVerifier {
       repeatedFailure
     };
   }
+
+  /**
+   * Build an honest summary string across single or multi-step ActionResults.
+   * @param {readonly import("../core/types.mjs").ActionResult[]} results
+   * @returns {string}
+   */
+  summarizeResults(results) {
+    const messages = results.map((r) => r.message).filter(Boolean);
+    if (results.length <= 1) {
+      return messages.join(" ");
+    }
+    const okCount = results.filter((r) => r.ok).length;
+    const failCount = results.length - okCount;
+    if (failCount === 0 || okCount === 0) {
+      return messages.join(" ");
+    }
+    return `Completed ${okCount}/${results.length} steps (${failCount} failed): ${messages.join(" ")}`;
+  }
 }

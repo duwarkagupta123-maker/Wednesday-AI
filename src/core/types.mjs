@@ -50,14 +50,24 @@
  * @property {string} name
  * @property {string} description
  * @property {RiskLevel} riskLevel
+ * @property {Record<string, unknown>} [parameters]
  * @property {(params: Record<string, unknown>, context: ActionContext) => Promise<ActionResult>} execute
+ */
+
+/**
+ * Runtime context passed to AI brains during planning.
+ * @typedef {Object} BrainRuntimeContext
+ * @property {string} [activeApp]
+ * @property {string} [screenSummary]
+ * @property {string} [memoryContext]
+ * @property {string} [observedAt]
  */
 
 /**
  * Strategy interface for AI / rule-based intent parsers (DIP).
  * @typedef {Object} BrainProvider
  * @property {string} name
- * @property {(input: string) => Promise<readonly ActionIntent[]>} parse
+ * @property {(input: string, context?: BrainRuntimeContext) => Promise<readonly ActionIntent[]>} parse
  */
 
 /**

@@ -170,6 +170,7 @@ final class WakeWordDetector {
   private var pendingInlineCommand = ""
   private var isListening = false
   private var isEngineRunning = false
+  private var taskGeneration: UInt64 = 0
   private var onWakeHandler: ((String) -> Void)?
   private var onSpeechInterruptHandler: (() -> Void)?
   private var interruptOnAnySpeech = false
@@ -181,7 +182,7 @@ final class WakeWordDetector {
   private var preRollBuffers: [AVAudioPCMBuffer] = []
   private let maxPreRollBuffers = 24
 
-  init(wakeWords: [String] = ["hey lucky", "ok lucky", "okay lucky", "lucky", "hey jarvis", "ok jarvis", "okay jarvis", "jarvis"]) {
+  init(wakeWords: [String] = ["hey lucky", "ok lucky", "okay lucky", "lucky", "hey wednesday", "ok wednesday", "okay wednesday", "wednesday", "hey jarvis", "ok jarvis", "okay jarvis", "jarvis"]) {
     self.wakeWords = wakeWords
   }
 
@@ -201,12 +202,24 @@ final class WakeWordDetector {
     self.onSpeechInterruptHandler = onSpeechInterrupt
     self.onWakeHandler = onWake
     self.didEmitInterrupt = false
+    self.pendingInlineCommand = ""
     isListening = true
+
+    let authStatus = SFSpeechRecognizer.authorizationStatus()
+    if authStatus == .authorized {
+      if ensureAudioEngineRunning(), interruptOnAnySpeech, task == nil {
+        beginRecognitionTask()
+      }
+      return
+    }
+    guard authStatus == .notDetermined else { return }
 
     SFSpeechRecognizer.requestAuthorization { [weak self] status in
       DispatchQueue.main.async {
         guard let self = self, self.isListening, status == .authorized else { return }
-        _ = self.ensureAudioEngineRunning()
+        if self.ensureAudioEngineRunning(), self.interruptOnAnySpeech, self.task == nil {
+          self.beginRecognitionTask()
+        }
       }
     }
   }
@@ -272,6 +285,9 @@ final class WakeWordDetector {
       isEngineRunning = true
       return true
     } catch {
+      audioEngine.stop()
+      audioEngine.reset()
+      inputNode.removeTap(onBus: 0)
       isEngineRunning = false
       return false
     }
@@ -287,6 +303,8 @@ final class WakeWordDetector {
 
   private func resetVadIdleTimer() {
     vadIdleTimer?.invalidate()
+    vadIdleTimer = nil
+    guard !interruptOnAnySpeech else { return }
     vadIdleTimer = Timer.scheduledTimer(withTimeInterval: 3.5, repeats: false) { [weak self] _ in
       guard let self = self, self.isListening else { return }
       if self.pendingInlineCommand.isEmpty {
@@ -296,6 +314,7 @@ final class WakeWordDetector {
   }
 
   private func finishCurrentTask() {
+    taskGeneration &+= 1
     recycleTimer?.invalidate()
     recycleTimer = nil
     vadIdleTimer?.invalidate()
@@ -325,6 +344,8 @@ final class WakeWordDetector {
     guard isListening, let recognizer = recognizer, recognizer.isAvailable else { return }
     guard ensureAudioEngineRunning() else { return }
     finishCurrentTask()
+    taskGeneration &+= 1
+    let taskGen = taskGeneration
 
     let req = SFSpeechAudioBufferRecognitionRequest()
     req.shouldReportPartialResults = true
@@ -346,7 +367,7 @@ final class WakeWordDetector {
 
     task = recognizer.recognitionTask(with: req) { [weak self] result, error in
       DispatchQueue.main.async {
-        guard let self = self, self.isListening else { return }
+        guard let self = self, self.isListening, self.taskGeneration == taskGen else { return }
         if let result = result {
           let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
           if self.interruptOnAnySpeech {
@@ -381,9 +402,20 @@ final class WakeWordDetector {
             }
           } else if let command = self.matchWakeWord(in: text) {
             if command.isEmpty && self.pendingInlineCommand.isEmpty {
-              let cb = self.onWakeHandler
-              self.stop()
-              cb?("")
+              if result.isFinal {
+                let cb = self.onWakeHandler
+                self.stop()
+                cb?("")
+                return
+              }
+              if self.inlineDebounceTimer == nil {
+                self.inlineDebounceTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: false) { [weak self] _ in
+                  guard let self = self, self.isListening, self.taskGeneration == taskGen, self.pendingInlineCommand.isEmpty else { return }
+                  let cb = self.onWakeHandler
+                  self.stop()
+                  cb?("")
+                }
+              }
               return
             }
             if !command.isEmpty {
@@ -397,7 +429,7 @@ final class WakeWordDetector {
               self.inlineDebounceTimer?.invalidate()
               let vadDelay = max(0.9, min(3.0, (Double(ProcessInfo.processInfo.environment["LUCKY_VAD_SILENCE_MS"] ?? ProcessInfo.processInfo.environment["WEDNESDAY_VAD_SILENCE_MS"] ?? "") ?? 1200.0) / 1000.0))
               self.inlineDebounceTimer = Timer.scheduledTimer(withTimeInterval: vadDelay, repeats: false) { [weak self] _ in
-                guard let self = self, self.isListening else { return }
+                guard let self = self, self.isListening, self.taskGeneration == taskGen else { return }
                 let finalCmd = self.pendingInlineCommand
                 let cb = self.onWakeHandler
                 self.stop()
@@ -421,9 +453,9 @@ final class WakeWordDetector {
     let tokens = trimmed.lowercased()
       .components(separatedBy: CharacterSet.alphanumerics.inverted)
       .filter { !$0.isEmpty }
-    let alwaysInterrupt: Set<String> = ["stop", "wait", "ruko", "bas", "cancel", "jarvis"]
+    let alwaysInterrupt: Set<String> = ["stop", "wait", "ruko", "bas", "cancel", "lucky", "wednesday", "jarvis"]
     let hasStopWord = tokens.contains { alwaysInterrupt.contains($0) }
-    let nonEchoTokens = tokens.filter { !echoWords.contains($0) }
+    let nonEchoTokens = tokens.filter { !echoWords.contains($0) && $0.count >= 3 }
     guard hasStopWord || !nonEchoTokens.isEmpty else { return nil }
     if let wakeCmd = matchWakeWord(in: trimmed) {
       return wakeCmd
@@ -882,7 +914,7 @@ final class SiriOrbWindowController {
     statusLabel.stringValue = display
 
     let textWidth = panelWidth - 60
-    let measured = statusLabel.sizeThatFits(NSSize(width: textWidth, height: 240))
+    let measured = statusLabel.sizeThatFits(NSSize(width: textWidth, height: 420))
     let labelHeight = min(220, max(18, ceil(measured.height)))
     let pillHeight = labelHeight + 16
     let totalHeight = pillHeight + 12 + orbSize + 10
@@ -1060,6 +1092,49 @@ private func hotKeyHandler(
     }
   }
   return noErr
+}
+
+final class SpeechTurnCoordinator {
+  private let lock = NSLock()
+  private var generation: UInt64 = 0
+  private var interrupted = false
+  private var speaking = false
+
+  func beginSpeech() -> UInt64 {
+    lock.lock()
+    defer { lock.unlock() }
+    generation &+= 1
+    interrupted = false
+    speaking = true
+    return generation
+  }
+
+  func isCurrent(_ gen: UInt64) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return generation == gen && !interrupted
+  }
+
+  func interrupt(gen: UInt64? = nil) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    if let target = gen, target != generation {
+      return false
+    }
+    interrupted = true
+    speaking = false
+    return true
+  }
+
+  func finishSpeech(gen: UInt64) -> (isCurrent: Bool, wasInterrupted: Bool) {
+    lock.lock()
+    defer { lock.unlock() }
+    guard generation == gen else {
+      return (false, true)
+    }
+    speaking = false
+    return (true, interrupted)
+  }
 }
 
 final class SkydiveCaptureCoordinator {
@@ -1366,10 +1441,42 @@ final class WarmTtsClient {
   private var stdinHandle: FileHandle?
   private var stdoutHandle: FileHandle?
   private var buffer = Data()
+  private var edgeTtsUnavailable = false
+  private var hasSynthesizedOnce = false
+
+  var isEdgeTtsUnavailable: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return edgeTtsUnavailable
+  }
+
+  private func canImportEdgeTtsLocked(pythonPath: String) -> Bool {
+    let check = Process()
+    check.launchPath = pythonPath
+    check.arguments = ["-c", "import edge_tts"]
+    check.standardOutput = FileHandle.nullDevice
+    check.standardError = FileHandle.nullDevice
+    do {
+      try check.run()
+      check.waitUntilExit()
+      return check.terminationStatus == 0
+    } catch {
+      return false
+    }
+  }
 
   func warmUp(projectRoot: String, edgeBin: String?) {
     lock.lock()
     defer { lock.unlock() }
+    if edgeTtsUnavailable { return }
+    guard let py = resolvePython(edgeBin: edgeBin) else {
+      edgeTtsUnavailable = true
+      return
+    }
+    if !canImportEdgeTtsLocked(pythonPath: py) {
+      edgeTtsUnavailable = true
+      return
+    }
     _ = ensureWorkerLocked(projectRoot: projectRoot, edgeBin: edgeBin)
   }
 
@@ -1405,6 +1512,9 @@ final class WarmTtsClient {
         process = nil
         stdinHandle = nil
         stdoutHandle = nil
+        if !hasSynthesizedOnce {
+          edgeTtsUnavailable = true
+        }
         return false
       }
       buffer.append(chunk)
@@ -1412,7 +1522,11 @@ final class WarmTtsClient {
         let lineData = buffer.subdata(in: 0..<nlIndex)
         buffer.removeSubrange(0...nlIndex)
         let line = String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return line == "OK"
+        if line == "OK" {
+          hasSynthesizedOnce = true
+          return true
+        }
+        return false
       }
     }
   }
@@ -1436,6 +1550,9 @@ final class WarmTtsClient {
   }
 
   private func ensureWorkerLocked(projectRoot: String, edgeBin: String?) -> Bool {
+    if edgeTtsUnavailable {
+      return false
+    }
     if let p = process, p.isRunning {
       return true
     }
@@ -1498,6 +1615,32 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   private var lastEscPressAt: Date?
   private var activeProcess: Process?
   private var activeSayProcess: Process?
+  private let sayProcessLock = NSLock()
+  private let speechCoordinator = SpeechTurnCoordinator()
+  private var pendingWakeResumeWorkItem: DispatchWorkItem?
+  private var wakeResumeGeneration: UInt64 = 0
+
+  private func setActiveSayProcess(_ proc: Process?) {
+    sayProcessLock.lock()
+    activeSayProcess = proc
+    sayProcessLock.unlock()
+  }
+
+  private func clearActiveSayProcess(_ proc: Process) {
+    sayProcessLock.lock()
+    if activeSayProcess === proc {
+      activeSayProcess = nil
+    }
+    sayProcessLock.unlock()
+  }
+
+  private func terminateActiveSayProcess() {
+    sayProcessLock.lock()
+    let proc = activeSayProcess
+    activeSayProcess = nil
+    sayProcessLock.unlock()
+    proc?.terminate()
+  }
   private lazy var projectRoot: String = resolveProjectRoot()
 
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -1517,11 +1660,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     }
     commandBar = CommandBarController(
       onSubmit: { [weak self] text in
-        if self?.isSkydiveActive == true {
-          self?.sendSkydiveMessage(["type": "final", "text": text])
-        } else {
-          self?.executeCommand(text, allowFollowUp: false)
-        }
+        self?.executeCommand(text, allowFollowUp: false)
       },
       onMic: { [weak self] in
         self?.triggerVoiceCommand()
@@ -1645,11 +1784,14 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   }
 
   @objc func toggleSkydiveMode() {
-    if isSkydiveActive {
-      stopSkydiveMode()
-    } else {
-      startSkydiveMode()
-    }
+    cancelPendingWakeWordResume()
+    wakeDetector.stop()
+    interruptActiveTurnForNewInput()
+    pausePlayingMedia()
+    guard ensureLuckySessionRunning() else { return }
+    isManualOrbActive = true
+    commandBar.hide()
+    listenSkydiveLoop()
   }
 
   @objc private func toggleSkydivePause() {
@@ -1686,15 +1828,14 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     }
   }
 
-  private func startSkydiveMode(listenAfter: Bool = true) {
-    if isSkydiveActive {
-      stopSkydiveMode()
+  @discardableResult
+  private func ensureLuckySessionRunning() -> Bool {
+    if isSkydiveActive, let proc = skydiveProcess, proc.isRunning {
+      return true
     }
-    cancelCurrentActivity()
     wakeDetector.stop()
     isSkydiveActive = true
     isSkydivePaused = false
-    isManualOrbActive = true
     skydivePauseItem.isEnabled = true
 
     // ScreenCaptureKit stays OFF until the unified Lucky runtime requests screen assistance.
@@ -1731,13 +1872,18 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
           self?.consumeSkydiveOutput(data)
         }
       }
+      return true
     } catch {
-      orbController.apply(state: "listening", text: "Failed to start Skydive worker.")
+      orbController.apply(state: "listening", text: "Failed to start Lucky session.")
       stopSkydiveMode()
-      return
+      return false
     }
+  }
 
-    orbController.apply(state: "listening", text: "Lucky ready — speak or type anytime.")
+  private func startSkydiveMode(listenAfter: Bool = true) {
+    cancelPendingWakeWordResume()
+    guard ensureLuckySessionRunning() else { return }
+    isManualOrbActive = true
     if listenAfter {
       listenSkydiveLoop()
     }
@@ -1750,8 +1896,8 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     isManualOrbActive = false
     speechListener.stop(deliverResult: false)
     bargeInDetector.stop()
-    activeSayProcess?.terminate()
-    activeSayProcess = nil
+    _ = speechCoordinator.interrupt()
+    terminateActiveSayProcess()
     sendSkydiveMessage(["type": "stop"])
     try? skydiveStdin?.close()
     skydiveStdin = nil
@@ -1860,102 +2006,280 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
         orbController.apply(state: orbState, text: text)
       }
     } else if type == "speak", let text = obj["text"] as? String, !text.isEmpty {
-      speakSkydiveReply(text)
+      speakReply(text, enableBargeIn: true) { [weak self] in
+        guard let self = self, self.isSkydiveActive, !self.isSkydivePaused else { return }
+        self.listenSkydiveLoop()
+      }
     } else if type == "stop_speech" {
-      activeSayProcess?.terminate()
-      activeSayProcess = nil
+      _ = speechCoordinator.interrupt()
+      terminateActiveSayProcess()
       bargeInDetector.stop()
     }
   }
 
   private func listenSkydiveLoop() {
-    guard isSkydiveActive, !isSkydivePaused else { return }
-    let vadEndSeconds = max(0.9, min(3.0, (Double(ProcessInfo.processInfo.environment["LUCKY_VAD_SILENCE_MS"] ?? ProcessInfo.processInfo.environment["WEDNESDAY_VAD_SILENCE_MS"] ?? "") ?? 1200.0) / 1000.0))
+    guard ensureLuckySessionRunning(), !isSkydivePaused else { return }
+    cancelPendingWakeWordResume()
+    isVoiceBusy = true
+    isManualOrbActive = true
+    commandBar.hide()
+    orbController.apply(state: "listening", text: "Listening...")
+    let followUpRaw = envValue("LUCKY_FOLLOWUP_IDLE_MS", legacy: "WEDNESDAY_FOLLOWUP_IDLE_MS") ?? ""
+    let followUpIdleSeconds = max(2.0, min(30.0, (Double(followUpRaw) ?? 5000.0) / 1000.0))
+    let vadEndSeconds = max(0.9, min(3.0, (Double(envValue("LUCKY_VAD_SILENCE_MS", legacy: "WEDNESDAY_VAD_SILENCE_MS") ?? "") ?? 1200.0) / 1000.0))
     speechListener.start(
-      initialIdleSeconds: 12.0,
+      initialIdleSeconds: followUpIdleSeconds,
       endOfSpeechSeconds: vadEndSeconds,
       onPartial: { [weak self] partial in
         guard let self = self, self.isSkydiveActive, !self.isSkydivePaused else { return }
         self.orbController.apply(state: "listening", text: partial)
         self.sendSkydiveMessage(["type": "partial", "text": partial])
       },
-      onComplete: { [weak self] finalText, _ in
+      onComplete: { [weak self] finalText, fallbackNeeded in
         guard let self = self, self.isSkydiveActive, !self.isSkydivePaused else { return }
+        if fallbackNeeded && finalText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+          self.listenWithWhisperFallback()
+          return
+        }
         let trimmed = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
           self.sendSkydiveMessage(["type": "final", "text": trimmed])
         } else {
-          self.listenSkydiveLoop()
+          self.enterStandbyPreservingSession()
         }
       }
     )
   }
 
-  private func speakSkydiveReply(_ replyText: String) {
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      guard let self = self, self.isSkydiveActive else { return }
-      let spoken = replyText
-        .replacingOccurrences(of: "&quot;", with: "\"")
-        .replacingOccurrences(of: "&#39;", with: "'")
-        .replacingOccurrences(of: "&amp;", with: "&")
-        .replacingOccurrences(of: "`", with: "")
-        .replacingOccurrences(of: "*", with: "")
-        .trimmingCharacters(in: .whitespacesAndNewlines)
+  private func enterStandbyPreservingSession() {
+    speechListener.stop(deliverResult: false)
+    bargeInDetector.stop()
+    isVoiceBusy = false
+    isManualOrbActive = false
+    isInterrupted = false
+    orbController.apply(state: "idle", text: "")
+    scheduleWakeWordResume(delay: 0.15)
+  }
 
+  private func envValue(_ luckyKey: String, legacy legacyKey: String) -> String? {
+    let env = ProcessInfo.processInfo.environment
+    if let val = env[luckyKey], !val.isEmpty {
+      return val
+    }
+    if let legacy = env[legacyKey], !legacy.isEmpty {
+      return legacy
+    }
+    return nil
+  }
+
+  private func speakReply(_ replyText: String, enableBargeIn: Bool = true, onDone: (() -> Void)? = nil) {
+    let spoken = replyText
+      .replacingOccurrences(of: "&quot;", with: "\"")
+      .replacingOccurrences(of: "&#39;", with: "'")
+      .replacingOccurrences(of: "&amp;", with: "&")
+      .replacingOccurrences(of: "`", with: "")
+      .replacingOccurrences(of: "*", with: "")
+      .replacingOccurrences(of: "\r", with: " ")
+      .replacingOccurrences(of: "\n", with: ". ")
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+
+    guard !spoken.isEmpty else {
       DispatchQueue.main.async {
+        onDone?()
+      }
+      return
+    }
+
+    let speechGen = speechCoordinator.beginSpeech()
+    isInterrupted = false
+    terminateActiveSayProcess()
+
+    DispatchQueue.main.async {
+      guard self.speechCoordinator.isCurrent(speechGen) else { return }
+      self.cancelPendingWakeWordResume()
+      self.speechListener.stop(deliverResult: false)
+      self.orbController.apply(state: "speaking", text: spoken)
+      if enableBargeIn {
         self.bargeInDetector.start(
-          interruptOnAnySpeech: false,
-          onWake: { [weak self] _ in
-            guard let self = self, self.isSkydiveActive else { return }
-            self.activeSayProcess?.terminate()
-            self.activeSayProcess = nil
+          interruptOnAnySpeech: true,
+          echoText: spoken,
+          onSpeechInterrupt: { [weak self] in
+            guard let self = self, self.speechCoordinator.interrupt(gen: speechGen) else { return }
+            self.isInterrupted = true
+            self.terminateActiveSayProcess()
+            self.orbController.apply(state: "listening", text: "Listening...")
+          },
+          onWake: { [weak self] afterWake in
+            guard let self = self else { return }
+            _ = self.speechCoordinator.interrupt(gen: speechGen)
+            self.isInterrupted = true
+            self.terminateActiveSayProcess()
             self.bargeInDetector.stop()
-            self.sendSkydiveMessage(["type": "interrupt"])
-            self.listenSkydiveLoop()
+            let trimmed = afterWake.trimmingCharacters(in: .whitespacesAndNewlines)
+            if self.isSkydiveActive {
+              self.sendSkydiveMessage(["type": "interrupt"])
+            }
+            self.interruptSpeakingAndListen(inlineCommand: trimmed)
           }
         )
       }
 
-      let tmpMp3 = "/tmp/wednesday-skydive-say-\(Int(Date().timeIntervalSince1970 * 1000)).mp3"
-      let defaultNeural = self.containsDevanagari(spoken) ? "hi-IN-MadhurNeural" : "en-IN-PrabhatNeural"
-      let neuralVoice = ProcessInfo.processInfo.environment["WEDNESDAY_NEURAL_VOICE"] ?? defaultNeural
-      let edgeBin = self.resolveEdgeTtsBinary()
+      DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        guard let self = self else { return }
+        let shouldContinue = { (self.isSkydiveActive || self.isVoiceBusy) && self.speechCoordinator.isCurrent(speechGen) }
+        guard shouldContinue(), !self.isInterrupted else {
+          DispatchQueue.main.async {
+            if self.speechCoordinator.finishSpeech(gen: speechGen).isCurrent {
+              self.bargeInDetector.stop()
+            }
+          }
+          return
+        }
 
-      var played = false
-      if ProcessInfo.processInfo.environment["WEDNESDAY_TTS"] != "system",
-         self.warmTts.synthesize(text: spoken, voice: neuralVoice, rate: "+12%", outPath: tmpMp3, projectRoot: self.projectRoot, edgeBin: edgeBin),
-         self.isSkydiveActive,
-         FileManager.default.fileExists(atPath: tmpMp3) {
-        let playTask = Process()
-        playTask.launchPath = "/usr/bin/afplay"
-        playTask.arguments = [tmpMp3]
-        self.activeSayProcess = playTask
-        try? playTask.run()
-        playTask.waitUntilExit()
-        played = true
-      }
-      try? FileManager.default.removeItem(atPath: tmpMp3)
+        let voiceName = self.envValue("LUCKY_VOICE", legacy: "WEDNESDAY_VOICE") ?? "Rishi"
+        let defaultNeural = self.containsDevanagari(spoken) ? "hi-IN-MadhurNeural" : "en-IN-PrabhatNeural"
+        let neuralVoice = self.envValue("LUCKY_NEURAL_VOICE", legacy: "WEDNESDAY_NEURAL_VOICE") ?? defaultNeural
+        let ttsMode = self.envValue("LUCKY_TTS", legacy: "WEDNESDAY_TTS")
+        let chunks = self.splitSpeechChunks(spoken)
+        let batchId = Int(Date().timeIntervalSince1970 * 1000)
 
-      if !played && self.isSkydiveActive {
-        let sayTask = Process()
-        sayTask.launchPath = "/usr/bin/say"
-        sayTask.arguments = ["-v", "Rishi", "-r", "188", spoken]
-        self.activeSayProcess = sayTask
-        try? sayTask.run()
-        sayTask.waitUntilExit()
-      }
-      self.activeSayProcess = nil
+        var playedNeural = false
+        var remainingFallbackText: String? = nil
+        if ttsMode != "system" && !self.warmTts.isEdgeTtsUnavailable && !chunks.isEmpty {
+          let edgeBin = self.resolveEdgeTtsBinary()
+          var prefetchedPath: String? = nil
+          var prefetchedOk = false
+          var prefetchGroup: DispatchGroup? = nil
 
-      DispatchQueue.main.async {
-        self.bargeInDetector.stop()
-        if self.isSkydiveActive && !self.isSkydivePaused {
-          self.listenSkydiveLoop()
+          for (idx, chunk) in chunks.enumerated() {
+            guard shouldContinue() && !self.isInterrupted else {
+              if let path = prefetchedPath {
+                prefetchGroup?.wait()
+                try? FileManager.default.removeItem(atPath: path)
+              }
+              break
+            }
+
+            let chunkMp3: String
+            let synthOk: Bool
+            if let group = prefetchGroup, let path = prefetchedPath {
+              group.wait()
+              chunkMp3 = path
+              synthOk = prefetchedOk
+              prefetchGroup = nil
+              prefetchedPath = nil
+              prefetchedOk = false
+            } else {
+              chunkMp3 = "/tmp/lucky-say-\(batchId)-\(idx).mp3"
+              synthOk = self.warmTts.synthesize(
+                text: chunk,
+                voice: neuralVoice,
+                rate: "+12%",
+                outPath: chunkMp3,
+                projectRoot: self.projectRoot,
+                edgeBin: edgeBin
+              )
+            }
+
+            guard synthOk, shouldContinue(), !self.isInterrupted,
+                  FileManager.default.fileExists(atPath: chunkMp3) else {
+              try? FileManager.default.removeItem(atPath: chunkMp3)
+              if shouldContinue() && !self.isInterrupted {
+                remainingFallbackText = chunks[idx...].joined(separator: " ")
+              }
+              break
+            }
+
+            // Pre-synthesize the next sentence while afplay plays the current one.
+            if idx + 1 < chunks.count && shouldContinue() && !self.isInterrupted {
+              let nextChunk = chunks[idx + 1]
+              let nextPath = "/tmp/lucky-say-\(batchId)-\(idx + 1).mp3"
+              let group = DispatchGroup()
+              group.enter()
+              prefetchedPath = nextPath
+              prefetchGroup = group
+              DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                defer { group.leave() }
+                guard let self = self, shouldContinue(), !self.isInterrupted else { return }
+                prefetchedOk = self.warmTts.synthesize(
+                  text: nextChunk,
+                  voice: neuralVoice,
+                  rate: "+12%",
+                  outPath: nextPath,
+                  projectRoot: self.projectRoot,
+                  edgeBin: edgeBin
+                )
+              }
+            }
+
+            let playTask = Process()
+            playTask.launchPath = "/usr/bin/afplay"
+            playTask.arguments = [chunkMp3]
+            self.setActiveSayProcess(playTask)
+            try? playTask.run()
+            playTask.waitUntilExit()
+            self.clearActiveSayProcess(playTask)
+            try? FileManager.default.removeItem(atPath: chunkMp3)
+
+            if playTask.terminationStatus != 0 || !shouldContinue() || self.isInterrupted {
+              if let path = prefetchedPath {
+                prefetchGroup?.wait()
+                try? FileManager.default.removeItem(atPath: path)
+                prefetchGroup = nil
+                prefetchedPath = nil
+              }
+              break
+            }
+            playedNeural = true
+          }
+        }
+
+        let fallbackText = remainingFallbackText ?? (!playedNeural ? spoken : nil)
+        if let textToSay = fallbackText, !textToSay.isEmpty, shouldContinue() && !self.isInterrupted {
+          let sayTask = Process()
+          sayTask.launchPath = "/usr/bin/say"
+          sayTask.arguments = ["-v", voiceName, "-r", "188", textToSay]
+          self.setActiveSayProcess(sayTask)
+          try? sayTask.run()
+          sayTask.waitUntilExit()
+          self.clearActiveSayProcess(sayTask)
+        }
+
+        DispatchQueue.main.async {
+          let finish = self.speechCoordinator.finishSpeech(gen: speechGen)
+          guard finish.isCurrent else { return }
+          self.bargeInDetector.stop()
+          if finish.wasInterrupted || self.isInterrupted {
+            self.isInterrupted = false
+            return
+          }
+          onDone?()
         }
       }
     }
   }
 
+  private func cancelPendingWakeWordResume() {
+    wakeResumeGeneration &+= 1
+    pendingWakeResumeWorkItem?.cancel()
+    pendingWakeResumeWorkItem = nil
+  }
+
+  private func scheduleWakeWordResume(delay: TimeInterval) {
+    cancelPendingWakeWordResume()
+    let expectedGen = wakeResumeGeneration
+    let item = DispatchWorkItem { [weak self] in
+      guard let self = self,
+            self.wakeResumeGeneration == expectedGen else { return }
+      self.pendingWakeResumeWorkItem = nil
+      self.resumeWakeWordIfNeeded()
+    }
+    pendingWakeResumeWorkItem = item
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+  }
+
   private func resumeWakeWordIfNeeded() {
+    cancelPendingWakeWordResume()
     guard wakeEnabled, !isVoiceBusy, !isManualOrbActive, !commandBar.isVisible else { return }
     wakeDetector.start { [weak self] afterWake in
       guard let self = self, !self.isVoiceBusy else { return }
@@ -1963,20 +2287,9 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
       if afterWake.isEmpty {
         self.isVoiceBusy = true
         self.isManualOrbActive = true
-        self.orbController.apply(state: "listening", text: "Yes, I'm here.")
-        DispatchQueue.global(qos: .userInitiated).async {
-          let sayTask = Process()
-          sayTask.launchPath = "/usr/bin/say"
-          sayTask.arguments = ["-v", "Rishi", "-r", "182", "Yes, I'm here."]
-          self.activeSayProcess = sayTask
-          try? sayTask.run()
-          sayTask.waitUntilExit()
-          self.activeSayProcess = nil
-          DispatchQueue.main.async {
-            if self.isVoiceBusy {
-              self.listenLiveAndRun()
-            }
-          }
+        self.speakReply("Yes, I'm here.", enableBargeIn: true) { [weak self] in
+          guard let self = self, self.isVoiceBusy else { return }
+          self.listenSkydiveLoop()
         }
       } else {
         self.executeCommand(afterWake, allowFollowUp: true)
@@ -1997,20 +2310,19 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   private func cancelCurrentActivity() {
     bargeInDetector.stop()
     speechListener.stop(deliverResult: false)
+    _ = speechCoordinator.interrupt()
     activeProcess?.terminate()
     activeProcess = nil
-    activeSayProcess?.terminate()
-    activeSayProcess = nil
+    terminateActiveSayProcess()
     isVoiceBusy = false
     isManualOrbActive = false
     isInterrupted = false
     orbController.apply(state: "idle", text: "")
-    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-      self.resumeWakeWordIfNeeded()
-    }
+    scheduleWakeWordResume(delay: 0.3)
   }
 
   @objc func toggleCommandBar() {
+    cancelPendingWakeWordResume()
     wakeDetector.stop()
     if isVoiceBusy {
       cancelCurrentActivity()
@@ -2021,21 +2333,24 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     commandBar.toggle()
   }
 
-  @objc func triggerVoiceCommand() {
-    wakeDetector.stop()
+  private func interruptActiveTurnForNewInput() {
     bargeInDetector.stop()
-    if isVoiceBusy {
-      isInterrupted = true
-      activeProcess?.terminate()
-      activeProcess = nil
-      activeSayProcess?.terminate()
-      activeSayProcess = nil
-      pausePlayingMedia()
-      listenLiveAndRun()
-      return
+    speechListener.stop(deliverResult: false)
+    _ = speechCoordinator.interrupt()
+    activeProcess?.terminate()
+    activeProcess = nil
+    terminateActiveSayProcess()
+    if isSkydiveActive {
+      sendSkydiveMessage(["type": "interrupt"])
     }
+  }
+
+  @objc func triggerVoiceCommand() {
+    cancelPendingWakeWordResume()
+    wakeDetector.stop()
+    interruptActiveTurnForNewInput()
     pausePlayingMedia()
-    listenLiveAndRun()
+    listenSkydiveLoop()
   }
 
   private func pausePlayingMedia() {
@@ -2055,42 +2370,15 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     }
   }
 
-  private func listenLiveAndRun() {
+  private func listenWithWhisperFallback() {
     isVoiceBusy = true
     isManualOrbActive = true
-    commandBar.hide()
-    orbController.apply(state: "listening", text: "Listening...")
-
-    let vadEndSeconds = max(0.9, min(3.0, (Double(ProcessInfo.processInfo.environment["LUCKY_VAD_SILENCE_MS"] ?? ProcessInfo.processInfo.environment["WEDNESDAY_VAD_SILENCE_MS"] ?? "") ?? 1200.0) / 1000.0))
-    speechListener.start(
-      initialIdleSeconds: 5.0,
-      endOfSpeechSeconds: vadEndSeconds,
-      onPartial: { [weak self] partial in
-        self?.orbController.apply(state: "listening", text: partial)
-      },
-      onComplete: { [weak self] finalText, fallbackNeeded in
-        guard let self = self, self.isVoiceBusy else { return }
-        if fallbackNeeded {
-          self.listenWithWhisperFallback()
-          return
-        }
-        let trimmed = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-          self.cancelCurrentActivity()
-          return
-        }
-        self.executeCommand(trimmed, allowFollowUp: true)
-      }
-    )
-  }
-
-  private func listenWithWhisperFallback() {
     orbController.apply(state: "listening", text: "Listening (Mic)...")
     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
       guard let self = self else { return }
       let task = Process()
       task.launchPath = "/bin/zsh"
-      task.arguments = ["-lc", "cd '\(self.projectRoot)' && node src/cli.mjs --voice"]
+      task.arguments = ["-lc", "cd '\(self.projectRoot)' && node src/cli.mjs --voice --transcribe-only"]
       var env = ProcessInfo.processInfo.environment
       env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
       task.environment = env
@@ -2108,71 +2396,32 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
         return
       }
 
-      let rawOut = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-      let lines = rawOut
+      let transcript = (String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? "")
         .components(separatedBy: .newlines)
-        .filter { !$0.hasPrefix("[whisper]") && !$0.hasPrefix("[dictation]") && !$0.hasPrefix("[INFO]") }
-        .joined(separator: " ")
-        .replacingOccurrences(of: "[OK] ", with: "")
-        .replacingOccurrences(of: "[ERR] ", with: "")
-        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .last { !$0.isEmpty && !$0.hasPrefix("[") } ?? ""
 
-      if lines.isEmpty {
-        DispatchQueue.main.async {
-          self.cancelCurrentActivity()
+      DispatchQueue.main.async {
+        if transcript.isEmpty {
+          if self.isSkydiveActive {
+            self.enterStandbyPreservingSession()
+          } else {
+            self.cancelCurrentActivity()
+          }
+        } else {
+          self.executeCommand(transcript, allowFollowUp: true)
         }
-        return
       }
-
-      self.speakAndShow(lines, allowFollowUp: true)
     }
   }
 
   private func executeCommand(_ text: String, allowFollowUp: Bool) {
-    if !isSkydiveActive {
-      startSkydiveMode(listenAfter: false)
-    }
+    cancelPendingWakeWordResume()
+    guard ensureLuckySessionRunning() else { return }
     isVoiceBusy = false
     isManualOrbActive = true
     orbController.apply(state: "thinking", text: text)
     sendSkydiveMessage(["type": "final", "text": text])
-  }
-
-  private func executeOneShotCliFallback(_ text: String, allowFollowUp: Bool) {
-    isVoiceBusy = true
-    isManualOrbActive = true
-    orbController.apply(state: "thinking", text: text)
-
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      guard let self = self else { return }
-      let escaped = text.replacingOccurrences(of: "'", with: "'\\''")
-      let task = Process()
-      task.launchPath = "/bin/zsh"
-      task.arguments = ["-c", "cd '\(self.projectRoot)' && node src/cli.mjs --gui-confirm '\(escaped)'"]
-      var env = ProcessInfo.processInfo.environment
-      env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-      task.environment = env
-
-      let outPipe = Pipe()
-      let errPipe = Pipe()
-      task.standardOutput = outPipe
-      task.standardError = errPipe
-      self.activeProcess = task
-      try? task.run()
-      task.waitUntilExit()
-
-      let wasCancelled = !self.isVoiceBusy
-      self.activeProcess = nil
-      if wasCancelled {
-        return
-      }
-
-      let rawOut = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-      let rawErr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-      let replyText = self.sanitizeReplyText(stdout: rawOut, stderr: rawErr, exitCode: task.terminationStatus)
-
-      self.speakAndShow(replyText, allowFollowUp: allowFollowUp)
-    }
   }
 
   private func sanitizeReplyText(stdout: String, stderr: String, exitCode: Int32) -> String {
@@ -2197,6 +2446,48 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
       return "Done."
     }
     return trimmedOut
+  }
+
+  private func splitSpeechChunks(_ text: String) -> [String] {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return [] }
+    let terminators: Set<Character> = [".", "!", "?", "।", "॥", "\n"]
+    let closingChars: Set<Character> = ["\"", "'", ")", "]", "”", "’"]
+    let chars = Array(trimmed)
+    var chunks: [String] = []
+    var current = ""
+    var i = 0
+    while i < chars.count {
+      let ch = chars[i]
+      current.append(ch)
+      let isBoundaryChar = terminators.contains(ch)
+      let nextIsBoundaryFollower = (i + 1 == chars.count) || chars[i + 1].isWhitespace || closingChars.contains(chars[i + 1]) || terminators.contains(chars[i + 1])
+      if isBoundaryChar && (ch == "\n" || nextIsBoundaryFollower) {
+        while i + 1 < chars.count && (closingChars.contains(chars[i + 1]) || terminators.contains(chars[i + 1])) {
+          i += 1
+          current.append(chars[i])
+        }
+        let piece = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !piece.isEmpty {
+          if let last = chunks.last, piece.count < 12 {
+            chunks[chunks.count - 1] = "\(last) \(piece)"
+          } else {
+            chunks.append(piece)
+          }
+        }
+        current = ""
+      }
+      i += 1
+    }
+    let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !tail.isEmpty {
+      if let last = chunks.last, tail.count < 12 {
+        chunks[chunks.count - 1] = "\(last) \(tail)"
+      } else {
+        chunks.append(tail)
+      }
+    }
+    return chunks.isEmpty ? [trimmed] : chunks
   }
 
   private func containsDevanagari(_ text: String) -> Bool {
@@ -2226,120 +2517,22 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
     DispatchQueue.main.async {
       guard self.isVoiceBusy else { return }
       self.isInterrupted = true
-      self.activeSayProcess?.terminate()
-      self.activeSayProcess = nil
+      self.terminateActiveSayProcess()
       self.orbController.apply(state: "listening", text: "Listening...")
     }
   }
 
   private func interruptSpeakingAndListen(inlineCommand: String) {
     DispatchQueue.main.async {
-      guard self.isVoiceBusy else { return }
+      guard self.isVoiceBusy || self.isSkydiveActive else { return }
       self.isInterrupted = true
       self.bargeInDetector.stop()
-      self.activeSayProcess?.terminate()
-      self.activeSayProcess = nil
+      self.terminateActiveSayProcess()
       let trimmed = inlineCommand.trimmingCharacters(in: .whitespacesAndNewlines)
       if !trimmed.isEmpty {
         self.executeCommand(trimmed, allowFollowUp: true)
       } else {
-        self.listenLiveAndRun()
-      }
-    }
-  }
-
-  private func speakAndShow(_ replyText: String, allowFollowUp: Bool) {
-    let spoken = replyText
-      .replacingOccurrences(of: "&quot;", with: "\"")
-      .replacingOccurrences(of: "&#39;", with: "'")
-      .replacingOccurrences(of: "&amp;", with: "&")
-      .replacingOccurrences(of: "`", with: "")
-      .replacingOccurrences(of: "*", with: "")
-      .replacingOccurrences(of: "\r", with: " ")
-      .replacingOccurrences(of: "\n", with: ". ")
-      .trimmingCharacters(in: .whitespacesAndNewlines)
-
-    isInterrupted = false
-    DispatchQueue.main.async {
-      self.orbController.apply(state: "speaking", text: spoken)
-      self.bargeInDetector.start(
-        interruptOnAnySpeech: false,
-        onWake: { [weak self] afterWake in
-          self?.interruptSpeakingAndListen(inlineCommand: afterWake)
-        }
-      )
-    }
-
-    let voiceName = ProcessInfo.processInfo.environment["WEDNESDAY_VOICE"] ?? "Rishi"
-    let defaultNeural = containsDevanagari(spoken) ? "hi-IN-MadhurNeural" : "en-IN-PrabhatNeural"
-    let neuralVoice = ProcessInfo.processInfo.environment["WEDNESDAY_NEURAL_VOICE"] ?? defaultNeural
-    let tmpMp3 = "/tmp/wednesday-say-\(Int(Date().timeIntervalSince1970 * 1000)).mp3"
-
-    var playedNeural = false
-    if ProcessInfo.processInfo.environment["WEDNESDAY_TTS"] != "system" {
-      let edgeBin = resolveEdgeTtsBinary()
-      var synthOk = warmTts.synthesize(
-        text: spoken,
-        voice: neuralVoice,
-        rate: "+12%",
-        outPath: tmpMp3,
-        projectRoot: projectRoot,
-        edgeBin: edgeBin
-      )
-
-      if !synthOk, let edgeBin = edgeBin, self.isVoiceBusy && !self.isInterrupted {
-        let ttsTask = Process()
-        ttsTask.launchPath = edgeBin
-        ttsTask.arguments = [
-          "--voice=\(neuralVoice)",
-          "--rate=+12%",
-          "--text=\(spoken)",
-          "--write-media=\(tmpMp3)"
-        ]
-        ttsTask.standardOutput = FileHandle.nullDevice
-        ttsTask.standardError = FileHandle.nullDevice
-        self.activeSayProcess = ttsTask
-        try? ttsTask.run()
-        ttsTask.waitUntilExit()
-        synthOk = ttsTask.terminationStatus == 0
-      }
-
-      if synthOk && self.isVoiceBusy && !self.isInterrupted && FileManager.default.fileExists(atPath: tmpMp3) {
-        let playTask = Process()
-        playTask.launchPath = "/usr/bin/afplay"
-        playTask.arguments = [tmpMp3]
-        self.activeSayProcess = playTask
-        try? playTask.run()
-        playTask.waitUntilExit()
-        playedNeural = true
-      }
-      try? FileManager.default.removeItem(atPath: tmpMp3)
-    }
-
-    if !playedNeural && self.isVoiceBusy && !self.isInterrupted {
-      let sayTask = Process()
-      sayTask.launchPath = "/usr/bin/say"
-      sayTask.arguments = ["-v", voiceName, "-r", "188", spoken]
-      self.activeSayProcess = sayTask
-      try? sayTask.run()
-      sayTask.waitUntilExit()
-    }
-
-    self.activeSayProcess = nil
-
-    DispatchQueue.main.async {
-      self.bargeInDetector.stop()
-      if self.isInterrupted {
-        self.isInterrupted = false
-        return
-      }
-      if !self.isVoiceBusy {
-        return
-      }
-      if allowFollowUp {
-        self.listenLiveAndRun()
-      } else {
-        self.cancelCurrentActivity()
+        self.listenSkydiveLoop()
       }
     }
   }
@@ -2351,7 +2544,7 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
   }
 
   private func resolveProjectRoot() -> String {
-    if let envRoot = ProcessInfo.processInfo.environment["WEDNESDAY_ROOT"], !envRoot.isEmpty {
+    if let envRoot = envValue("LUCKY_ROOT", legacy: "WEDNESDAY_ROOT") {
       return envRoot
     }
     let bundleParent = URL(fileURLWithPath: Bundle.main.bundlePath).deletingLastPathComponent().path

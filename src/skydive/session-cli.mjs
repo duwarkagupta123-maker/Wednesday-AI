@@ -48,10 +48,11 @@ async function main() {
   }
 
   const safetyGuard = new SafetyGuard((promptMessage) => showMacosConfirmDialog(runCommand, promptMessage));
+  const getMemoryContext = () =>
+    [memoryStore.getPromptContext(), chatHistory.toPromptContext()].filter(Boolean).join("\n\n");
   const brain = createBrain(undefined, {
     actions: registry.list(),
-    getMemoryContext: () =>
-      [memoryStore.getPromptContext(), chatHistory.toPromptContext()].filter(Boolean).join("\n\n")
+    getMemoryContext
   });
   const screenContext = new SkydiveScreenContext({ runCommand });
 
@@ -63,6 +64,7 @@ async function main() {
     safetyGuard,
     runCommand,
     screenContext,
+    getMemoryContext,
     onEvent: (event) => {
       if (!stopped || event["state"] === "idle") {
         emitJson({ type: "event", ...event });

@@ -51,7 +51,7 @@ export class OllamaBrain {
   /**
    * Parse user input using local Ollama (with multi-model routing when enabled).
    * @param {string} input
-   * @param {{ onToken?: (chunk: string) => void }} [callOptions]
+   * @param {import("../core/types.mjs").BrainRuntimeContext & { onToken?: (chunk: string) => void }} [callOptions]
    * @returns {Promise<readonly import("../core/types.mjs").ActionIntent[]>}
    */
   async parse(input, callOptions = {}) {
@@ -60,8 +60,9 @@ export class OllamaBrain {
       return [];
     }
 
+    const memoryContext = callOptions.memoryContext ?? this.#getMemoryContext();
     const messages = [
-      { role: "system", content: buildSystemPrompt(this.#actions, this.#getMemoryContext()) },
+      { role: "system", content: buildSystemPrompt(this.#actions, memoryContext, callOptions) },
       { role: "user", content: clean }
     ];
 

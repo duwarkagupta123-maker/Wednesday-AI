@@ -13,6 +13,12 @@
  */
 
 export { ActionRegistry } from "./core/action-registry.mjs";
+export {
+  DEFAULT_ACTION_SCHEMAS,
+  getActionSchema,
+  validateActionParams,
+  toGeminiFunctionDeclarations
+} from "./core/action-schemas.mjs";
 export { SafetyGuard } from "./core/safety-guard.mjs";
 export { WednesdayAssistant } from "./core/assistant.mjs";
 export { ChatHistory } from "./core/chat-history.mjs";
@@ -50,7 +56,11 @@ export {
   ModelFallbackManager
 } from "./brain/ollama-model-manager.mjs";
 export { FallbackBrain } from "./brain/fallback-brain.mjs";
-export { buildSystemPrompt, parseBrainJsonResponse } from "./brain/prompt-builder.mjs";
+export {
+  buildSystemPrompt,
+  parseBrainJsonResponse,
+  extractGeminiToolIntents
+} from "./brain/prompt-builder.mjs";
 export { createBrain } from "./brain/brain-factory.mjs";
 export { MacosSpeaker } from "./voice/speaker.mjs";
 export { createSpeechProvider, createSpeechOutputProvider } from "./voice/speech-provider.mjs";

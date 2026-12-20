@@ -25,16 +25,16 @@ export const DEFAULT_ROLE_SPECS = Object.freeze({
     role: "fast",
     candidates: Object.freeze(["qwen3.5:4b", "llama3.2:latest", "llama3.2", "qwen2.5-coder:1.5b-base"]),
     temperature: 0.25,
-    numPredict: 256,
+    numPredict: 768,
     keepAlive: "10m",
-    timeoutMs: 15_000,
+    timeoutMs: 25_000,
     approxRamGb: 3.0
   }),
   reasoning: Object.freeze({
     role: "reasoning",
     candidates: Object.freeze(["qwen3.5:9b", "llama3.1:8b", "qwen3.5:4b", "llama3.2:latest"]),
     temperature: 0.35,
-    numPredict: 512,
+    numPredict: 1536,
     keepAlive: "5m",
     timeoutMs: 30_000,
     approxRamGb: 6.0
@@ -43,7 +43,7 @@ export const DEFAULT_ROLE_SPECS = Object.freeze({
     role: "coding",
     candidates: Object.freeze(["qwen2.5-coder:7b", "qwen2.5-coder:1.5b-base", "qwen3.5:9b", "llama3.1:8b"]),
     temperature: 0.2,
-    numPredict: 640,
+    numPredict: 1536,
     keepAlive: "5m",
     timeoutMs: 25_000,
     approxRamGb: 5.0

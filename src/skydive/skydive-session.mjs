@@ -7,6 +7,9 @@
 import { extractPreliminarySafeIntent } from "./voice-stream.mjs";
 import { SkydiveTaskController } from "./task-controller.mjs";
 import { matchInstantCommand } from "../brain/instant-commands.mjs";
+import { TaskPlanner } from "../orchestration/task-planner.mjs";
+import { ResultVerifier } from "../orchestration/result-verifier.mjs";
+import { getActionSchema, validateActionParams } from "../core/action-schemas.mjs";
 
 /**
  * @typedef {"idle" | "listening" | "understanding" | "planning" | "acting" | "verifying" | "waiting_approval" | "paused" | "interrupted" | "error"} SkydiveState
@@ -62,8 +65,10 @@ export function needsScreenAssistance(input, intents = []) {
  * Stateful real-time Skydive computer-use session.
  */
 export class SkydiveSession {
-  /** @type {import("../core/types.mjs").BrainProvider} */
-  #brain;
+  /** @type {TaskPlanner} */
+  #planner;
+  /** @type {ResultVerifier} */
+  #verifier = new ResultVerifier();
   /** @type {import("../core/action-registry.mjs").ActionRegistry} */
   #registry;
   /** @type {import("../core/safety-guard.mjs").SafetyGuard} */
@@ -72,6 +77,8 @@ export class SkydiveSession {
   #runCommand;
   /** @type {import("./screen-stream.mjs").SkydiveScreenContext} */
   #screenContext;
+  /** @type {() => string} */
+  #getMemoryContext;
   /** @type {SkydiveTaskController} */
   #taskController = new SkydiveTaskController();
   /** @type {(event: Record<string, unknown>) => void} */
@@ -100,16 +107,27 @@ export class SkydiveSession {
    *   safetyGuard: import("../core/safety-guard.mjs").SafetyGuard,
    *   runCommand: import("../core/types.mjs").CommandRunner,
    *   screenContext: import("./screen-stream.mjs").SkydiveScreenContext,
+   *   getMemoryContext?: () => string,
    *   onEvent?: (event: Record<string, unknown>) => void,
    *   onStopSpeech?: () => void
    * }} deps
    */
-  constructor({ brain, registry, safetyGuard, runCommand, screenContext, onEvent = () => {}, onStopSpeech = () => {} }) {
-    this.#brain = brain;
+  constructor({
+    brain,
+    registry,
+    safetyGuard,
+    runCommand,
+    screenContext,
+    getMemoryContext = () => "",
+    onEvent = () => {},
+    onStopSpeech = () => {}
+  }) {
+    this.#planner = new TaskPlanner({ brain, registry });
     this.#registry = registry;
     this.#safetyGuard = safetyGuard;
     this.#runCommand = runCommand;
     this.#screenContext = screenContext;
+    this.#getMemoryContext = getMemoryContext;
     this.#onEvent = onEvent;
     this.#onStopSpeech = onStopSpeech;
   }
@@ -355,10 +373,37 @@ export class SkydiveSession {
 
       const planStart = performance.now();
       const instant = matchInstantCommand(clean, { lastScroll: this.#lastScroll });
+      /** @type {import("../core/types.mjs").BrainRuntimeContext} */
+      const runtimeContext = {
+        activeApp: obs.activeApp || undefined,
+        screenSummary: obs.summary || undefined,
+        memoryContext: this.#getMemoryContext() || undefined,
+        observedAt: new Date().toISOString()
+      };
       const contextualPrompt = obs.summary
         ? `[Live Screen: ${obs.activeApp} - ${obs.windowTitle}] ${obs.summary}\nUser request: ${clean}`
         : clean;
-      const intents = instant ? [instant] : await this.#brain.parse(contextualPrompt);
+
+      /** @type {readonly import("../core/types.mjs").ActionIntent[]} */
+      let intents = [];
+      /** @type {readonly { action: string, reason: string }[]} */
+      let rejectedDetails = [];
+
+      if (instant) {
+        const instantHandler = this.#registry.get(instant.action);
+        const instantCheck = instantHandler
+          ? validateActionParams(getActionSchema(instantHandler), instant.params)
+          : { ok: false, reason: "Unknown action (not in allowlist)" };
+        if (instantCheck.ok) {
+          intents = [instant];
+        } else {
+          rejectedDetails = [{ action: instant.action, reason: instantCheck.reason }];
+        }
+      } else {
+        const plan = await this.#planner.plan(contextualPrompt, runtimeContext);
+        intents = plan.intents;
+        rejectedDetails = plan.rejectedDetails;
+      }
       const planMs = instant ? 0 : Math.round(performance.now() - planStart);
 
       if (!this.#taskController.isCurrent(taskId, signal) || this.#paused || this.#stopped) {
@@ -378,14 +423,20 @@ export class SkydiveSession {
       }
 
       if (intents.length === 0) {
-        const msg = "Samajh nahi aaya — could you rephrase?";
+        const msg =
+          rejectedDetails.length > 0
+            ? rejectedDetails.map((d) => `Blocked '${d.action}': ${d.reason}.`).join(" ")
+            : "Samajh nahi aaya — could you rephrase?";
         this.#taskController.finishTask(taskId);
         this.#emit({ state: "listening", taskId, currentTask: clean, text: msg, agentControlling: false });
         return { ok: false, taskId, message: msg, results: [], metrics: { screenMs: obs.screenMs, planMs } };
       }
 
       /** @type {import("../core/types.mjs").ActionResult[]} */
-      const results = [];
+      const results = rejectedDetails.map((d) => ({
+        ok: false,
+        message: `Blocked '${d.action}': ${d.reason}.`
+      }));
       /** @type {string[]} */
       const completedSteps = [];
       let actionMs = 0;
@@ -508,7 +559,7 @@ export class SkydiveSession {
         results.push(res);
       }
 
-      const summary = results.map((r) => r.message).filter(Boolean).join(" ") || "Done.";
+      const summary = this.#verifier.summarizeResults(results) || "Done.";
       const totalMs = Math.round(performance.now() - totalStart);
       const metrics = { screenMs: obs.screenMs, planMs, actionMs, verifyMs, totalMs };
 

@@ -139,6 +139,7 @@ function parseCliArgs(argv) {
     popup: flags.has("--popup"),
     jarvis: flags.has("--jarvis"),
     doctor: flags.has("--doctor"),
+    transcribeOnly: flags.has("--transcribe-only"),
     guiConfirm: flags.has("--gui-confirm"),
     commandText: textParts.join(" ").trim()
   };
@@ -194,7 +195,14 @@ async function main() {
   if (args.popup || args.voice) {
     const heard = await listener.listenOnce();
     if (!heard.text) {
-      console.log("[INFO] Cancelled or no voice input captured.");
+      if (!args.transcribeOnly) {
+        console.log("[INFO] Cancelled or no voice input captured.");
+      }
+      rl.close();
+      process.exit(0);
+    }
+    if (args.transcribeOnly) {
+      console.log(heard.text);
       rl.close();
       process.exit(0);
     }

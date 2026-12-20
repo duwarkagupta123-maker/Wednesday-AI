@@ -3,6 +3,8 @@
  * @module orchestration/task-planner
  */
 
+import { getActionSchema, validateActionParams } from "../core/action-schemas.mjs";
+
 const MAX_PLAN_STEPS = 8;
 
 /**
@@ -28,30 +30,50 @@ export class TaskPlanner {
   /**
    * Generate and validate a bounded plan of ActionIntents.
    * @param {string} input
-   * @returns {Promise<{ intents: readonly import("../core/types.mjs").ActionIntent[], rejected: readonly string[] }>}
+   * @param {import("../core/types.mjs").BrainRuntimeContext} [context]
+   * @returns {Promise<{
+   *   intents: readonly import("../core/types.mjs").ActionIntent[],
+   *   rejected: readonly string[],
+   *   rejectedDetails: readonly { action: string, reason: string }[]
+   * }>}
    */
-  async plan(input) {
-    const rawIntents = await this.#brain.parse(input);
+  async plan(input, context) {
+    const rawIntents = await this.#brain.parse(input, context);
     /** @type {import("../core/types.mjs").ActionIntent[]} */
     const valid = [];
     /** @type {string[]} */
     const rejected = [];
+    /** @type {{ action: string, reason: string }[]} */
+    const rejectedDetails = [];
 
     for (const intent of rawIntents.slice(0, MAX_PLAN_STEPS)) {
-      if (!intent || typeof intent.action !== "string" || !this.#registry.get(intent.action)) {
-        rejected.push(intent?.action || "unknown");
+      const actionName = intent && typeof intent.action === "string" ? intent.action.trim() : "";
+      const handler = actionName ? this.#registry.get(actionName) : undefined;
+      if (!handler) {
+        const missing = actionName || "unknown";
+        rejected.push(missing);
+        rejectedDetails.push({ action: missing, reason: "Unknown action (not in allowlist)" });
         continue;
       }
+
       const params =
         intent.params && typeof intent.params === "object" && !Array.isArray(intent.params)
           ? intent.params
           : {};
-      valid.push(Object.freeze({ action: intent.action, params, rawText: intent.rawText }));
+      const check = validateActionParams(getActionSchema(handler), params);
+      if (!check.ok) {
+        rejected.push(handler.name);
+        rejectedDetails.push({ action: handler.name, reason: check.reason });
+        continue;
+      }
+
+      valid.push(Object.freeze({ action: handler.name, params, rawText: intent.rawText }));
     }
 
     return Object.freeze({
       intents: Object.freeze(valid),
-      rejected: Object.freeze(rejected)
+      rejected: Object.freeze(rejected),
+      rejectedDetails: Object.freeze(rejectedDetails)
     });
   }
 }

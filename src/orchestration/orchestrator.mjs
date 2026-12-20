@@ -6,6 +6,7 @@
 import { ContextManager } from "./context-manager.mjs";
 import { TaskPlanner } from "./task-planner.mjs";
 import { ExecutionLoop } from "./execution-loop.mjs";
+import { ResultVerifier } from "./result-verifier.mjs";
 
 /**
  * Coordinates context observation, structured planning, safe execution, and verification.
@@ -17,6 +18,8 @@ export class Orchestrator {
   #planner;
   /** @type {ExecutionLoop} */
   #loop;
+  /** @type {ResultVerifier} */
+  #verifier;
   /** @type {import("../core/action-registry.mjs").ActionRegistry} */
   #registry;
   /** @type {((input: string, summary: string) => void) | undefined} */
@@ -35,23 +38,25 @@ export class Orchestrator {
    */
   constructor({ brain, registry, safetyGuard, runCommand, getMemoryContext, onTurnComplete, maxSteps }) {
     this.#registry = registry;
+    this.#verifier = new ResultVerifier();
     this.#context = new ContextManager({ getMemoryContext, runCommand });
     this.#planner = new TaskPlanner({ brain, registry });
-    this.#loop = new ExecutionLoop({ registry, safetyGuard, runCommand, maxSteps });
+    this.#loop = new ExecutionLoop({ registry, safetyGuard, runCommand, verifier: this.#verifier, maxSteps });
     this.#onTurnComplete = onTurnComplete;
   }
 
   /**
    * Run the full orchestration pipeline and return structured results plus timing telemetry.
    * @param {string} input
-   * @param {{ includeActiveApp?: boolean }} [options]
+   * @param {{ includeActiveApp?: boolean, screenSummary?: string }} [options]
    * @returns {Promise<{
    *   results: readonly import("../core/types.mjs").ActionResult[],
    *   summary: string,
    *   elapsedMs: number,
    *   stepsExecuted: number,
    *   replanned: boolean,
-   *   rejectedActions: readonly string[]
+   *   rejectedActions: readonly string[],
+   *   rejectedDetails: readonly { action: string, reason: string }[]
    * }>}
    */
   async run(input, options = {}) {
@@ -64,15 +69,24 @@ export class Orchestrator {
         elapsedMs: Math.round(performance.now() - startedAt),
         stepsExecuted: 0,
         replanned: false,
-        rejectedActions: []
+        rejectedActions: [],
+        rejectedDetails: []
       };
     }
 
-    const plan = await this.#planner.plan(observation.userInput);
+    /** @type {import("../core/types.mjs").BrainRuntimeContext} */
+    const runtimeContext = {
+      activeApp: observation.activeApp,
+      memoryContext: observation.memoryContext,
+      observedAt: observation.observedAt,
+      ...(options.screenSummary ? { screenSummary: options.screenSummary } : {})
+    };
+
+    const plan = await this.#planner.plan(observation.userInput, runtimeContext);
     if (plan.intents.length === 0) {
       const msg =
-        plan.rejected.length > 0
-          ? `Blocked unsupported action(s): ${plan.rejected.join(", ")}.`
+        plan.rejectedDetails.length > 0
+          ? `Blocked invalid/unsupported action(s): ${plan.rejectedDetails.map((d) => `${d.action} (${d.reason})`).join(", ")}.`
           : "Samajh nahi aaya.";
       return {
         results: [{ ok: false, message: msg }],
@@ -80,19 +94,20 @@ export class Orchestrator {
         elapsedMs: Math.round(performance.now() - startedAt),
         stepsExecuted: 0,
         replanned: false,
-        rejectedActions: plan.rejected
+        rejectedActions: plan.rejected,
+        rejectedDetails: plan.rejectedDetails
       };
     }
 
     const exec = await this.#loop.run(plan.intents, async (failedIntent, result) => {
       const recoveryPrompt = `Previous step '${failedIntent.action}' failed with: ${result.message}. Original goal: ${observation.userInput}. Provide an alternative safe step or reply.`;
-      const replan = await this.#planner.plan(recoveryPrompt);
+      const replan = await this.#planner.plan(recoveryPrompt, runtimeContext);
       return replan.intents.filter(
         (i) => i.action !== failedIntent.action || JSON.stringify(i.params) !== JSON.stringify(failedIntent.params)
       );
     });
 
-    const summary = exec.results.map((r) => r.message).filter(Boolean).join(" ");
+    const summary = this.#verifier.summarizeResults(exec.results);
     if (summary && this.#onTurnComplete) {
       try {
         this.#onTurnComplete(observation.userInput, summary);
@@ -107,7 +122,8 @@ export class Orchestrator {
       elapsedMs: Math.round(performance.now() - startedAt),
       stepsExecuted: exec.stepsExecuted,
       replanned: exec.replanned,
-      rejectedActions: plan.rejected
+      rejectedActions: plan.rejected,
+      rejectedDetails: plan.rejectedDetails
     });
   }
 

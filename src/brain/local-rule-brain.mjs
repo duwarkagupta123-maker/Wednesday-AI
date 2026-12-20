@@ -297,12 +297,26 @@ export class LocalRuleBrain {
     const clauses = splitClauses(clean);
     /** @type {import("../core/types.mjs").ActionIntent[]} */
     const intents = [];
+    /** @type {string[]} */
+    const unmatched = [];
 
     for (const clause of clauses) {
       const matched = this.#matchClause(clause);
       if (matched) {
         intents.push(matched);
+      } else {
+        unmatched.push(clause);
       }
+    }
+
+    if (intents.length > 0 && unmatched.length > 0) {
+      intents.push({
+        action: "reply",
+        params: {
+          text: `I could not handle this part locally: ${unmatched.join(", ")}. Ask with Gemini or Ollama enabled for a full answer.`
+        },
+        rawText: unmatched.join(", ")
+      });
     }
 
     return Object.freeze(intents);

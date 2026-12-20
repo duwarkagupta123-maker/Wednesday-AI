@@ -3,13 +3,15 @@
  * Reads GEMINI_API_KEY from environment variables (never hardcoded).
  * @module brain/gemini-brain
  */
-import { buildSystemPrompt, parseBrainJsonResponse } from "./prompt-builder.mjs";
+import { buildSystemPrompt, extractGeminiToolIntents } from "./prompt-builder.mjs";
+import { toGeminiFunctionDeclarations } from "../core/action-schemas.mjs";
 
-const DEFAULT_MODEL = "gemini-2.0-flash";
-const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_MODEL = "gemini-3.5-flash-lite";
+const DEFAULT_TIMEOUT_MS = 25_000;
+const DEFAULT_MAX_OUTPUT_TOKENS = 2048;
 
 /**
- * BrainProvider backed by Google Gemini generateContent API.
+ * BrainProvider backed by Google Gemini generateContent API with optional native tool calling.
  */
 export class GeminiBrain {
   name = "gemini";
@@ -19,18 +21,21 @@ export class GeminiBrain {
   #model;
   /** @type {typeof fetch} */
   #fetchFn;
-  /** @type {readonly { name: string, description: string }[]} */
+  /** @type {readonly { name: string, description: string, parameters?: Record<string, unknown> }[]} */
   #actions;
   /** @type {() => string} */
   #getMemoryContext;
+  /** @type {boolean} */
+  #useToolCalling;
 
   /**
    * @param {{
    *   apiKey?: string,
    *   model?: string,
    *   fetchFn?: typeof fetch,
-   *   actions?: readonly { name: string, description: string }[],
-   *   getMemoryContext?: () => string
+   *   actions?: readonly { name: string, description: string, parameters?: Record<string, unknown> }[],
+   *   getMemoryContext?: () => string,
+   *   useToolCalling?: boolean
    * }} [options]
    */
   constructor(options = {}) {
@@ -43,17 +48,38 @@ export class GeminiBrain {
     this.#fetchFn = options.fetchFn ?? fetch;
     this.#actions = options.actions ?? [];
     this.#getMemoryContext = options.getMemoryContext ?? (() => "");
+    this.#useToolCalling = options.useToolCalling ?? this.#actions.length > 0;
   }
 
   /**
    * Parse user input using Gemini.
    * @param {string} input
+   * @param {import("../core/types.mjs").BrainRuntimeContext} [runtimeContext]
    * @returns {Promise<readonly import("../core/types.mjs").ActionIntent[]>}
    */
-  async parse(input) {
+  async parse(input, runtimeContext = {}) {
     const clean = input.trim();
     if (!clean) {
       return [];
+    }
+
+    const memoryContext = runtimeContext.memoryContext ?? this.#getMemoryContext();
+    const useTools = this.#useToolCalling && this.#actions.length > 0;
+
+    /** @type {Record<string, unknown>} */
+    const body = {
+      systemInstruction: {
+        parts: [{ text: buildSystemPrompt(this.#actions, memoryContext, runtimeContext) }]
+      },
+      contents: [{ role: "user", parts: [{ text: clean }] }],
+      generationConfig: useTools
+        ? { temperature: 0.35, maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS }
+        : { temperature: 0.45, maxOutputTokens: DEFAULT_MAX_OUTPUT_TOKENS, responseMimeType: "application/json" }
+    };
+
+    if (useTools) {
+      body["tools"] = [{ functionDeclarations: toGeminiFunctionDeclarations(this.#actions) }];
+      body["toolConfig"] = { functionCallingConfig: { mode: "AUTO" } };
     }
 
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(this.#model)}:generateContent`;
@@ -63,16 +89,7 @@ export class GeminiBrain {
         "Content-Type": "application/json",
         "x-goog-api-key": this.#apiKey
       },
-      body: JSON.stringify({
-        systemInstruction: {
-          parts: [{ text: buildSystemPrompt(this.#actions, this.#getMemoryContext()) }]
-        },
-        contents: [{ role: "user", parts: [{ text: clean }] }],
-        generationConfig: {
-          temperature: 0.45,
-          responseMimeType: "application/json"
-        }
-      }),
+      body: JSON.stringify(body),
       signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS)
     });
 
@@ -80,9 +97,8 @@ export class GeminiBrain {
       throw new Error(`Gemini API request failed with status ${response.status}.`);
     }
 
-    /** @type {{ candidates?: { content?: { parts?: { text?: string }[] } }[] }} */
+    /** @type {{ candidates?: { content?: { parts?: { text?: string, functionCall?: { name?: string, args?: Record<string, unknown> } }[] } }[] }} */
     const payload = await response.json();
-    const text = payload.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
-    return parseBrainJsonResponse(text, clean);
+    return extractGeminiToolIntents(payload, clean);
   }
 }
