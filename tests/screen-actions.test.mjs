@@ -31,17 +31,23 @@ function createScreenHarness(approveModerate = true) {
 }
 
 describe("ScreenActions", () => {
-  it("types text and presses key shortcuts via osascript", async () => {
+  it("types text and presses key shortcuts via tagged CoreGraphics events", async () => {
     const { assistant, calls } = createScreenHarness(true);
 
     const typed = await assistant.handleInput('likho hello "world"');
     assert.equal(typed[0]?.ok, true);
-    assert.equal(calls[0]?.cmd, "osascript");
-    assert.match(calls[0]?.args[1] ?? "", /keystroke "hello \\"world\\""/);
+    assert.equal(calls[0]?.cmd, "swift");
+    assert.match(calls[0]?.args[1] ?? "", /0x5745444E/);
+    assert.match(calls[0]?.args[1] ?? "", /keyboardSetUnicodeString/);
 
     const pressed = await assistant.handleInput("copy");
     assert.equal(pressed[0]?.ok, true);
-    assert.match(calls[1]?.args[1] ?? "", /keystroke "c" using \{command down\}/);
+    assert.equal(calls[1]?.cmd, "swift");
+    assert.match(calls[1]?.args[1] ?? "", /0x5745444E/);
+    assert.match(calls[1]?.args[1] ?? "", /virtualKey: 55, keyDown: true/);
+    assert.match(calls[1]?.args[1] ?? "", /virtualKey: 8, keyDown: true/);
+    assert.match(calls[1]?.args[1] ?? "", /virtualKey: 8, keyDown: false/);
+    assert.match(calls[1]?.args[1] ?? "", /virtualKey: 55, keyDown: false/);
   });
 
   it("clicks and scrolls via swift CoreGraphics", async () => {
@@ -387,9 +393,10 @@ describe("ScreenActions", () => {
     assert.match(calls[0]?.args[1] ?? "", /Thread\.sleep\(forTimeInterval:\s*0\.015\)/);
   });
 
-  it("type_text uses clipboard for Hindi/long text, restores clipboard, and redacts secrets", async () => {
+  it("type_text uses clipboard with tagged Cmd+V for Hindi/long text, restores clipboard on failure, and redacts secrets", async () => {
     /** @type {{ cmd: string, args: readonly string[] }[]} */
     const calls = [];
+    let failPaste = false;
     const registry = new ActionRegistry();
     for (const handler of createScreenActions()) {
       registry.register(handler);
@@ -402,6 +409,9 @@ describe("ScreenActions", () => {
         if (cmd === "pbpaste") {
           return { code: 0, stdout: "original-clip", stderr: "" };
         }
+        if (failPaste && cmd === "swift") {
+          return { code: 1, stdout: "", stderr: "paste failed" };
+        }
         return { code: 0, stdout: "", stderr: "" };
       }
     });
@@ -410,8 +420,18 @@ describe("ScreenActions", () => {
     assert.equal(hindiRes.ok, true);
     assert.equal(calls[0]?.cmd, "pbpaste");
     assert.match(calls[1]?.args[1] ?? "", /set the clipboard to "नमस्ते दुनिया"/);
-    assert.match(calls[2]?.args[1] ?? "", /keystroke "v" using \{command down\}/);
+    assert.equal(calls[2]?.cmd, "swift");
+    assert.match(calls[2]?.args[1] ?? "", /0x5745444E/);
+    assert.match(calls[2]?.args[1] ?? "", /virtualKey: 9, keyDown: true/);
     assert.match(calls[3]?.args[1] ?? "", /set the clipboard to "original-clip"/);
+
+    // Failure during tagged Cmd+V still restores original clipboard
+    calls.length = 0;
+    failPaste = true;
+    const failRes = await loop.executeIntent({ action: "type_text", params: { text: "नमस्ते" } });
+    assert.equal(failRes.ok, false);
+    assert.match(calls[3]?.args[1] ?? "", /set the clipboard to "original-clip"/);
+    failPaste = false;
 
     calls.length = 0;
     const secretRes = await loop.executeIntent({
@@ -421,5 +441,13 @@ describe("ScreenActions", () => {
     assert.equal(secretRes.ok, true);
     assert.doesNotMatch(secretRes.message, /SuperSecretValue/);
     assert.match(secretRes.message, /redacted/i);
+
+    // Invalid or duplicate modifiers and unsupported keys fail validation without spawning swift
+    calls.length = 0;
+    for (const bad of ["foo+c", "cmd+command+c", "cmd+", "unknownkey"]) {
+      const badRes = await loop.executeIntent({ action: "press_key", params: { key: bad } });
+      assert.equal(badRes.ok, false);
+    }
+    assert.equal(calls.length, 0);
   });
 });

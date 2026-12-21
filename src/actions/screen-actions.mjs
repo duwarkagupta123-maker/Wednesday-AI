@@ -15,18 +15,92 @@ export const WEDNESDAY_SYNTHETIC_EVENT_TAG = 0x5745444e;
 
 /** @type {Readonly<Record<string, number>>} */
 const KEY_CODES = Object.freeze({
+  a: 0,
+  s: 1,
+  d: 2,
+  f: 3,
+  h: 4,
+  g: 5,
+  z: 6,
+  x: 7,
+  c: 8,
+  v: 9,
+  b: 11,
+  q: 12,
+  w: 13,
+  e: 14,
+  r: 15,
+  y: 16,
+  t: 17,
+  "1": 18,
+  "2": 19,
+  "3": 20,
+  "4": 21,
+  "6": 22,
+  "5": 23,
+  "=": 24,
+  equals: 24,
+  "9": 25,
+  "7": 26,
+  "-": 27,
+  minus: 27,
+  "8": 28,
+  "0": 29,
+  "]": 30,
+  rightbracket: 30,
+  o: 31,
+  u: 32,
+  "[": 33,
+  leftbracket: 33,
+  i: 34,
+  p: 35,
   return: 36,
   enter: 36,
+  l: 37,
+  j: 38,
+  "'": 39,
+  quote: 39,
+  k: 40,
+  ";": 41,
+  semicolon: 41,
+  "\\": 42,
+  backslash: 42,
+  ",": 43,
+  comma: 43,
+  "/": 44,
+  slash: 44,
+  n: 45,
+  m: 46,
+  ".": 47,
+  period: 47,
   tab: 48,
   space: 49,
+  "`": 50,
+  grave: 50,
   backspace: 51,
   delete: 51,
   escape: 53,
   esc: 53,
+  f5: 96,
+  f6: 97,
+  f7: 98,
+  f3: 99,
+  f8: 100,
+  f9: 101,
+  f11: 103,
+  f10: 109,
+  f12: 111,
+  home: 115,
   pageup: 116,
   page_up: 116,
+  forwarddelete: 117,
+  forward_delete: 117,
+  f4: 118,
+  end: 119,
+  f2: 120,
   pagedown: 121,
   page_down: 121,
+  f1: 122,
   left: 123,
   right: 124,
   down: 125,
@@ -47,16 +121,24 @@ const HARMLESS_KEYS = new Set([
   "page_down"
 ]);
 
-/** @type {Readonly<Record<string, string>>} */
+/** @type {Readonly<Record<string, "command" | "control" | "option" | "shift">>} */
 const MODIFIER_MAP = Object.freeze({
-  cmd: "command down",
-  command: "command down",
-  ctrl: "control down",
-  control: "control down",
-  opt: "option down",
-  option: "option down",
-  alt: "option down",
-  shift: "shift down"
+  cmd: "command",
+  command: "command",
+  ctrl: "control",
+  control: "control",
+  opt: "option",
+  option: "option",
+  alt: "option",
+  shift: "shift"
+});
+
+/** @type {Readonly<Record<"command" | "control" | "option" | "shift", { keyCode: number, flagExpr: string }>>} */
+const MODIFIER_KEY_SPECS = Object.freeze({
+  command: { keyCode: 55, flagExpr: ".maskCommand" },
+  shift: { keyCode: 56, flagExpr: ".maskShift" },
+  option: { keyCode: 58, flagExpr: ".maskAlternate" },
+  control: { keyCode: 59, flagExpr: ".maskControl" }
 });
 
 /**
@@ -83,35 +165,116 @@ function fromCommand(out, successMessage, data) {
 }
 
 /**
- * Build AppleScript to press a key or modifier combo (e.g. "cmd+c", "enter").
+ * Strictly parse a key or modifier combo (e.g. "cmd+c", "enter"), rejecting unknown or duplicate modifiers.
  * @param {string} combo
- * @returns {string | null}
+ * @returns {{ keyCode: number, modifiers: Array<"command" | "control" | "option" | "shift"> } | null}
  */
-function buildKeyScript(combo) {
+function parseKeyCombo(combo) {
   const parts = combo
     .toLowerCase()
     .split("+")
-    .map((p) => p.trim())
-    .filter(Boolean);
-  if (parts.length === 0) {
+    .map((p) => p.trim());
+  if (parts.length === 0 || parts.some((p) => p.length === 0)) {
     return null;
   }
 
   const mainKey = parts[parts.length - 1] ?? "";
-  const modifiers = parts
-    .slice(0, -1)
-    .map((m) => MODIFIER_MAP[m])
-    .filter(Boolean);
-  const usingClause = modifiers.length > 0 ? ` using {${modifiers.join(", ")}}` : "";
+  const keyCode = KEY_CODES[mainKey];
+  if (keyCode === undefined) {
+    return null;
+  }
 
-  const code = KEY_CODES[mainKey];
-  if (code !== undefined) {
-    return `tell application "System Events" to key code ${code}${usingClause}`;
+  /** @type {Array<"command" | "control" | "option" | "shift">} */
+  const modifiers = [];
+  const seen = new Set();
+  for (const rawMod of parts.slice(0, -1)) {
+    const canonical = MODIFIER_MAP[rawMod];
+    if (!canonical || seen.has(canonical)) {
+      return null;
+    }
+    seen.add(canonical);
+    modifiers.push(canonical);
   }
-  if (mainKey.length === 1) {
-    return `tell application "System Events" to keystroke "${escapeAppleScript(mainKey)}"${usingClause}`;
+  return { keyCode, modifiers };
+}
+
+/**
+ * Build tagged CoreGraphics Swift fallback script for pressing a key with validated modifiers.
+ * @param {number} keyCode
+ * @param {Array<"command" | "control" | "option" | "shift">} modifiers
+ * @returns {string}
+ */
+function buildTaggedKeySwift(keyCode, modifiers) {
+  const specs = modifiers.map((m) => MODIFIER_KEY_SPECS[m]);
+  const flagExpr = specs.length > 0 ? `CGEventFlags([${specs.map((s) => s.flagExpr).join(", ")}])` : "CGEventFlags()";
+  const lines = [
+    "func runKey() {",
+    "  let src = CGEventSource(stateID: .hidSystemState)",
+    "  src?.userData = wednesdayTag"
+  ];
+  for (let i = 0; i < specs.length; i += 1) {
+    const heldFlags = specs
+      .slice(0, i + 1)
+      .map((s) => s.flagExpr)
+      .join(", ");
+    lines.push(
+      `  if let md = CGEvent(keyboardEventSource: src, virtualKey: ${specs[i].keyCode}, keyDown: true) { md.type = .flagsChanged; md.flags = CGEventFlags([${heldFlags}]); postTagged(md) }`
+    );
   }
-  return null;
+  lines.push(
+    "  defer {",
+    `    if let ku = CGEvent(keyboardEventSource: src, virtualKey: ${keyCode}, keyDown: false) { ku.flags = ${flagExpr}; postTagged(ku) }`
+  );
+  for (let i = specs.length - 1; i >= 0; i -= 1) {
+    const remFlags =
+      i > 0
+        ? `CGEventFlags([${specs
+            .slice(0, i)
+            .map((s) => s.flagExpr)
+            .join(", ")}])`
+        : "CGEventFlags()";
+    lines.push(
+      `    if let mu = CGEvent(keyboardEventSource: src, virtualKey: ${specs[i].keyCode}, keyDown: false) { mu.type = .flagsChanged; mu.flags = ${remFlags}; postTagged(mu) }`
+    );
+  }
+  lines.push(
+    "  }",
+    `  if let kd = CGEvent(keyboardEventSource: src, virtualKey: ${keyCode}, keyDown: true) { kd.flags = ${flagExpr}; postTagged(kd) }`,
+    "}",
+    "runKey()"
+  );
+  return buildTaggedCGEventScript(lines);
+}
+
+/**
+ * Build tagged CoreGraphics Swift fallback script for typing short ASCII text via UTF-16 CGEvents.
+ * @param {string} text
+ * @returns {string}
+ */
+function buildTaggedTypeTextSwift(text) {
+  const units = [];
+  for (let i = 0; i < text.length; i += 1) {
+    units.push(text.charCodeAt(i));
+  }
+  return buildTaggedCGEventScript([
+    "func runType() {",
+    "  let src = CGEventSource(stateID: .hidSystemState)",
+    "  src?.userData = wednesdayTag",
+    `  let units: [UniChar] = [${units.join(", ")}]`,
+    "  for unit in units {",
+    "    let arr: [UniChar] = [unit]",
+    "    if let kd = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true) {",
+    "      arr.withUnsafeBufferPointer { buf in kd.keyboardSetUnicodeString(stringLength: 1, unicodeString: buf.baseAddress) }",
+    "      postTagged(kd)",
+    "    }",
+    "    if let ku = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {",
+    "      arr.withUnsafeBufferPointer { buf in ku.keyboardSetUnicodeString(stringLength: 1, unicodeString: buf.baseAddress) }",
+    "      postTagged(ku)",
+    "    }",
+    "  }",
+    "}",
+    "runType()"
+  ]);
 }
 
 /**
@@ -337,9 +500,13 @@ export function createScreenActions(options = {}) {
         const safeMessage = containsSensitiveSecret(text) ? "Typed sensitive text (redacted)." : `Typed "${text}".`;
         const needsClipboard = /[^\x20-\x7E]/.test(text) || text.length > 40;
         if (!needsClipboard) {
-          const script = `tell application "System Events" to keystroke "${escapeAppleScript(text)}"`;
-          const out = await ctx.runCommand("osascript", ["-e", script]);
-          return fromCommand(out, safeMessage);
+          return runSocketOrSwift(inputClient, ctx, {
+            cmd: "type_text",
+            params: { text },
+            fallbackSwift: () => buildTaggedTypeTextSwift(text),
+            formatResult: () => ({ message: safeMessage }),
+            formatSwiftResult: (out) => fromCommand(out, safeMessage)
+          });
         }
 
         const prevClip = await ctx.runCommand("pbpaste", []);
@@ -352,11 +519,13 @@ export function createScreenActions(options = {}) {
           if (setOut.code !== 0) {
             return fromCommand(setOut, safeMessage);
           }
-          const pasteOut = await ctx.runCommand("osascript", [
-            "-e",
-            'tell application "System Events" to keystroke "v" using {command down}'
-          ]);
-          return fromCommand(pasteOut, safeMessage);
+          return await runSocketOrSwift(inputClient, ctx, {
+            cmd: "key",
+            params: { keyCode: KEY_CODES.v, modifiers: ["command"] },
+            fallbackSwift: () => buildTaggedKeySwift(KEY_CODES.v, ["command"]),
+            formatResult: () => ({ message: safeMessage }),
+            formatSwiftResult: (out) => fromCommand(out, safeMessage)
+          });
         } finally {
           if (hadPrevClip) {
             await ctx.runCommand("osascript", [
@@ -384,12 +553,17 @@ export function createScreenActions(options = {}) {
       },
       async execute(params, ctx) {
         const key = typeof params["key"] === "string" ? params["key"].trim() : "";
-        const script = buildKeyScript(key);
-        if (!script) {
+        const parsed = parseKeyCombo(key);
+        if (!parsed) {
           return { ok: false, message: `Unsupported key or shortcut '${key}'.` };
         }
-        const out = await ctx.runCommand("osascript", ["-e", script]);
-        return fromCommand(out, `Pressed ${key}.`);
+        return runSocketOrSwift(inputClient, ctx, {
+          cmd: "key",
+          params: { keyCode: parsed.keyCode, modifiers: parsed.modifiers },
+          fallbackSwift: () => buildTaggedKeySwift(parsed.keyCode, parsed.modifiers),
+          formatResult: () => ({ message: `Pressed ${key}.` }),
+          formatSwiftResult: (out) => fromCommand(out, `Pressed ${key}.`)
+        });
       }
     },
     {

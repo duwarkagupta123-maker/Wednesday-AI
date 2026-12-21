@@ -15,7 +15,7 @@ const RECONNECT_COOLDOWN_MS = 500;
 const MAX_LINE_BYTES = 64 * 1024;
 const PROTOCOL_VERSION = 1;
 
-const INPUT_GATED_COMMANDS = new Set(["click", "double_click", "drag", "move", "scroll"]);
+const INPUT_GATED_COMMANDS = new Set(["click", "double_click", "drag", "move", "scroll", "key", "type_text"]);
 
 /**
  * Resolve default Wednesday Unix socket path.

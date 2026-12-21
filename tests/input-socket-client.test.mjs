@@ -482,4 +482,78 @@ describe("InputSocketClient (Wednesday UDS)", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("enforces session gating, cancellation, and no-fallback-after-send for key and type_text", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "wed-sock-kbd-cli-"));
+    const sockPath = join(dir, "kbd.sock");
+    /** @type {{ cmd: string, params?: { state?: string, keyCode?: number, modifiers?: string[], text?: string } }[]} */
+    const received = [];
+    let stallKey = false;
+
+    const server = await startMockServer(sockPath, (msg, socket) => {
+      received.push(msg);
+      if (msg.cmd === "hello" || msg.cmd === "set_state") {
+        socket.write(`${JSON.stringify({ id: msg.id, ok: true, message: "ok" })}\n`);
+        return;
+      }
+      if ((msg.cmd === "key" || msg.cmd === "type_text") && !stallKey) {
+        socket.write(`${JSON.stringify({ id: msg.id, ok: true, message: "ok" })}\n`);
+      }
+    });
+
+    const client = new InputSocketClient({ socketPath: sockPath, token: "tok" });
+    const osascriptCalls = [];
+    let swiftCalls = 0;
+    const registry = new ActionRegistry();
+    for (const h of createScreenActions({ inputClient: client })) {
+      registry.register(h);
+    }
+    const loop = new ExecutionLoop({
+      registry,
+      safetyGuard: new SafetyGuard(async () => true),
+      runCommand: async (cmd, args) => {
+        if (cmd === "swift") swiftCalls += 1;
+        if (cmd === "pbpaste") return { code: 0, stdout: "saved-clip", stderr: "" };
+        if (cmd === "osascript") osascriptCalls.push(args[1] ?? "");
+        return { code: 0, stdout: "", stderr: "" };
+      }
+    });
+
+    try {
+      const k = await loop.executeIntent({ action: "press_key", params: { key: "cmd+c" } });
+      assert.equal(k.ok, true);
+
+      const t = await loop.executeIntent({ action: "type_text", params: { text: "hello" } });
+      assert.equal(t.ok, true);
+
+      // Hindi text uses clipboard + tagged Cmd+V over socket (no swift fallback)
+      const h = await loop.executeIntent({ action: "type_text", params: { text: "नमस्ते" } });
+      assert.equal(h.ok, true);
+      assert.equal(swiftCalls, 0);
+      assert.ok(osascriptCalls.some((s) => s.includes('set the clipboard to "नमस्ते"')));
+      assert.ok(osascriptCalls.some((s) => s.includes('set the clipboard to "saved-clip"')));
+
+      // Both key and type_text trigger set_state gating before execution
+      assert.equal(received.some((m) => m.cmd === "set_state" && m.params?.state === "active"), true);
+      assert.ok(received.find((m) => m.cmd === "key" && m.params?.keyCode === 8));
+      assert.ok(received.find((m) => m.cmd === "type_text" && m.params?.text === "hello"));
+      assert.ok(received.find((m) => m.cmd === "key" && m.params?.keyCode === 9));
+
+      // Post-send stall/abort must never fall back to swift
+      stallKey = true;
+      const ac = new AbortController();
+      const pending = loop.executeIntent({ action: "press_key", params: { key: "enter" } }, { signal: ac.signal });
+      setTimeout(() => ac.abort(), 15);
+      const aborted = await pending;
+      assert.equal(aborted.ok, false);
+      assert.match(aborted.message, /Cancelled/);
+      assert.equal(swiftCalls, 0);
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(received.some((m) => m.cmd === "cancel_all"), true);
+    } finally {
+      client.close();
+      await new Promise((r) => server.close(r));
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -1144,6 +1144,23 @@ final class SpeechTurnCoordinator {
   }
 }
 
+enum ScreenFrameClock {
+  static let clockName = "cm_host_time_ms"
+
+  static func currentHostMs() -> Int64 {
+    hostMs(from: CMClockGetTime(CMClockGetHostTimeClock()))
+  }
+
+  static func hostMs(from time: CMTime) -> Int64 {
+    guard time.isValid, time.isNumeric else { return -1 }
+    return CMTimeConvertScale(time, timescale: 1000, method: .roundHalfAwayFromZero).value
+  }
+
+  static func isFresh(sampleHostMs: Int64, minCaptureHostMs: Int64) -> Bool {
+    sampleHostMs > 0 && minCaptureHostMs > 0 && sampleHostMs >= minCaptureHostMs
+  }
+}
+
 final class SkydiveCaptureCoordinator {
   private let lock = NSLock()
   private var isActive = false
@@ -1199,15 +1216,164 @@ final class SkydiveCaptureCoordinator {
   }
 }
 
+private let wednesdaySharedSkydiveFramePath = "/tmp/wednesday-skydive-frame.png"
+
 @available(macOS 12.3, *)
 final class SkydiveScreenStream: NSObject, SCStreamOutput {
+  private final class CaptureWaiter {
+    let id: UInt64
+    let consumer: String
+    let minCaptureHostMs: Int64
+    let timer: DispatchSourceTimer
+    let completion: (Bool, [String: Any]?, String) -> Void
+    var settled = false
+
+    init(
+      id: UInt64,
+      consumer: String,
+      minCaptureHostMs: Int64,
+      timer: DispatchSourceTimer,
+      completion: @escaping (Bool, [String: Any]?, String) -> Void
+    ) {
+      self.id = id
+      self.consumer = consumer
+      self.minCaptureHostMs = minCaptureHostMs
+      self.timer = timer
+      self.completion = completion
+    }
+  }
+
   private var stream: SCStream?
   private let queue = DispatchQueue(label: "com.wednesday.skydive.screen", qos: .utility)
+  private let waiterQueue = DispatchQueue(label: "com.wednesday.skydive.screen.waiters", qos: .userInitiated)
   private let streamLock = NSLock()
   private let coordinator = SkydiveCaptureCoordinator()
   private let ciContext = CIContext()
-  private let framePath = "/tmp/wednesday-skydive-frame.png"
+  private let framePath: String
+  private let captureDir: String
   private var lastWriteAt: TimeInterval = 0
+  private var frameSeq: UInt64 = 0
+  private var nextWaiterId: UInt64 = 0
+  private var waiters: [CaptureWaiter] = []
+
+  init(
+    framePath: String = wednesdaySharedSkydiveFramePath,
+    captureDir: String = "/tmp"
+  ) {
+    self.framePath = framePath
+    self.captureDir = captureDir
+    super.init()
+  }
+
+  static func makeCaptureFilePath(dir: String = "/tmp", waiterId: UInt64, seq: UInt64) -> String {
+    let pid = ProcessInfo.processInfo.processIdentifier
+    let nonce = UUID().uuidString.lowercased()
+    return (dir as NSString).appendingPathComponent("wednesday-skydive-capture-\(pid)-\(waiterId)-\(seq)-\(nonce).png")
+  }
+
+  static func writeRestrictedCaptureFile(_ data: Data, to path: String) -> Bool {
+    let fd = Darwin.open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+    guard fd >= 0 else { return false }
+    var closed = false
+    defer {
+      if !closed {
+        Darwin.close(fd)
+      }
+    }
+    var st = Darwin.stat()
+    guard Darwin.fstat(fd, &st) == 0,
+          st.st_uid == getuid(),
+          (st.st_mode & 0o777) == 0o600 else {
+      closed = true
+      Darwin.close(fd)
+      _ = Darwin.unlink(path)
+      return false
+    }
+    var written = 0
+    let total = data.count
+    let ok = data.withUnsafeBytes { rawBuf -> Bool in
+      guard let base = rawBuf.baseAddress else { return total == 0 }
+      while written < total {
+        let n = Darwin.write(fd, base.advanced(by: written), total - written)
+        if n > 0 {
+          written += n
+        } else if n < 0 && errno == EINTR {
+          continue
+        } else {
+          return false
+        }
+      }
+      return true
+    }
+    closed = true
+    Darwin.close(fd)
+    if !ok {
+      _ = Darwin.unlink(path)
+    }
+    return ok
+  }
+
+  func captureFreshFrame(
+    timeoutMs: Int = 1500,
+    completion: @escaping (Bool, [String: Any]?, String) -> Void
+  ) {
+    let boundedTimeoutMs = max(200, min(2500, timeoutMs))
+    let minHostMs = ScreenFrameClock.currentHostMs()
+    guard minHostMs > 0 else {
+      completion(false, nil, "screen_capture_unavailable")
+      return
+    }
+
+    streamLock.lock()
+    nextWaiterId &+= 1
+    let waiterId = nextWaiterId
+    let consumer = "verify-\(waiterId)"
+    let timer = DispatchSource.makeTimerSource(queue: waiterQueue)
+    let waiter = CaptureWaiter(
+      id: waiterId,
+      consumer: consumer,
+      minCaptureHostMs: minHostMs,
+      timer: timer,
+      completion: completion
+    )
+    waiters.append(waiter)
+    streamLock.unlock()
+
+    timer.schedule(deadline: .now() + .milliseconds(boundedTimeoutMs))
+    timer.setEventHandler { [weak self] in
+      self?.resolveWaiter(id: waiterId, ok: false, data: nil, message: "screen_capture_timeout")
+    }
+    timer.resume()
+
+    start(consumer: consumer, fps: 5.0, width: 1280, height: 720) { [weak self] errMsg in
+      let lower = errMsg.lowercased()
+      let code = (lower.contains("declined") || lower.contains("denied") || lower.contains("tcc") || lower.contains("not authorized"))
+        ? "screen_capture_denied"
+        : "screen_capture_unavailable"
+      self?.resolveWaiter(id: waiterId, ok: false, data: nil, message: code)
+    }
+  }
+
+  private func resolveWaiter(id: UInt64, ok: Bool, data: [String: Any]?, message: String) {
+    streamLock.lock()
+    guard let idx = waiters.firstIndex(where: { $0.id == id }) else {
+      streamLock.unlock()
+      return
+    }
+    let waiter = waiters.remove(at: idx)
+    guard !waiter.settled else {
+      streamLock.unlock()
+      return
+    }
+    waiter.settled = true
+    waiter.timer.cancel()
+    streamLock.unlock()
+
+    waiterQueue.async { [weak self] in
+      self?.stop(consumer: waiter.consumer)
+      waiter.completion(ok, data, message)
+    }
+  }
 
   func start(consumer: String = "skydive", fps: Double = 2.0, width: Int = 1280, height: Int = 720, displayIndex: Int = 0, onError: ((String) -> Void)? = nil) {
     guard let gen = coordinator.beginStart(consumer: consumer) else {
@@ -1276,9 +1442,24 @@ final class SkydiveScreenStream: NSObject, SCStreamOutput {
     let snap = coordinator.snapshot()
     guard snap.isActive, type == .screen else { return }
 
+    if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+       let first = attachments.first,
+       let rawStatus = first[.status] as? Int,
+       let status = SCFrameStatus(rawValue: rawStatus),
+       status != .complete && status != .started {
+      return
+    }
+
+    let sampleHostMs = ScreenFrameClock.hostMs(from: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
+    guard sampleHostMs > 0 else { return }
+
     let now = Date().timeIntervalSince1970
-    if now - lastWriteAt < 0.45 { return }
-    lastWriteAt = now
+    let hasContinuousConsumer = snap.consumers.contains { !$0.hasPrefix("verify-") }
+    streamLock.lock()
+    let hasFreshWaiter = waiters.contains { !$0.settled && ScreenFrameClock.isFresh(sampleHostMs: sampleHostMs, minCaptureHostMs: $0.minCaptureHostMs) }
+    let throttled = !hasFreshWaiter && (!hasContinuousConsumer || (now - lastWriteAt < 0.45))
+    streamLock.unlock()
+    if throttled { return }
 
     guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
     let ciImage = CIImage(cvImageBuffer: imageBuffer)
@@ -1286,7 +1467,54 @@ final class SkydiveScreenStream: NSObject, SCStreamOutput {
     let rep = NSBitmapImageRep(cgImage: cgImage)
     guard let pngData = rep.representation(using: .png, properties: [:]) else { return }
     guard coordinator.isCurrent(snap.generation) else { return }
-    try? pngData.write(to: URL(fileURLWithPath: framePath), options: .atomic)
+
+    if hasContinuousConsumer && (now - lastWriteAt >= 0.45 || !FileManager.default.fileExists(atPath: framePath)) {
+      _ = try? pngData.write(to: URL(fileURLWithPath: framePath), options: .atomic)
+    }
+
+    streamLock.lock()
+    if hasContinuousConsumer {
+      lastWriteAt = now
+    }
+    frameSeq &+= 1
+    let seq = frameSeq
+    var satisfiedWaiters: [CaptureWaiter] = []
+    var remaining: [CaptureWaiter] = []
+    for waiter in waiters {
+      if !waiter.settled && ScreenFrameClock.isFresh(sampleHostMs: sampleHostMs, minCaptureHostMs: waiter.minCaptureHostMs) {
+        waiter.settled = true
+        waiter.timer.cancel()
+        satisfiedWaiters.append(waiter)
+      } else {
+        remaining.append(waiter)
+      }
+    }
+    waiters = remaining
+    streamLock.unlock()
+
+    for waiter in satisfiedWaiters {
+      let capturePath = Self.makeCaptureFilePath(dir: captureDir, waiterId: waiter.id, seq: seq)
+      let wrote = Self.writeRestrictedCaptureFile(pngData, to: capturePath)
+      if wrote {
+        let data: [String: Any] = [
+          "framePath": capturePath,
+          "capturedAtHostMs": sampleHostMs,
+          "minCaptureHostMs": waiter.minCaptureHostMs,
+          "clock": ScreenFrameClock.clockName,
+          "frameSeq": Int(seq),
+          "transient": true
+        ]
+        waiterQueue.async { [weak self] in
+          self?.stop(consumer: waiter.consumer)
+          waiter.completion(true, data, "ok")
+        }
+      } else {
+        waiterQueue.async { [weak self] in
+          self?.stop(consumer: waiter.consumer)
+          waiter.completion(false, nil, "screen_capture_unavailable")
+        }
+      }
+    }
   }
 }
 
@@ -1605,6 +1833,9 @@ protocol InputEventPoster: AnyObject {
   func postMouseUp(x: Int, y: Int, button: String, clickState: Int64) -> Bool
   func postDragStep(x: Int, y: Int) -> Bool
   func postScroll(wheel1: Int32, wheel2: Int32) -> Bool
+  func postModifierKey(keyCode: CGKeyCode, down: Bool, flags: CGEventFlags) -> Bool
+  func postKey(keyCode: CGKeyCode, down: Bool, flags: CGEventFlags) -> Bool
+  func postUnicodeChar(_ unit: UniChar, down: Bool) -> Bool
 }
 
 final class CGEventInputPoster: InputEventPoster {
@@ -1717,6 +1948,41 @@ final class CGEventInputPoster: InputEventPoster {
   func postScroll(wheel1: Int32, wheel2: Int32) -> Bool {
     guard let ev = CGEvent(scrollWheelEvent2Source: eventSource, units: .line, wheelCount: 2, wheel1: wheel1, wheel2: wheel2, wheel3: 0) else {
       return false
+    }
+    ev.setIntegerValueField(.eventSourceUserData, value: 0x5745444E)
+    ev.post(tap: .cghidEventTap)
+    return true
+  }
+
+  func postModifierKey(keyCode: CGKeyCode, down: Bool, flags: CGEventFlags) -> Bool {
+    guard let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: down) else {
+      return false
+    }
+    ev.type = .flagsChanged
+    ev.flags = flags
+    ev.setIntegerValueField(.eventSourceUserData, value: 0x5745444E)
+    ev.post(tap: .cghidEventTap)
+    return true
+  }
+
+  func postKey(keyCode: CGKeyCode, down: Bool, flags: CGEventFlags) -> Bool {
+    guard let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: down) else {
+      return false
+    }
+    ev.flags = flags
+    ev.setIntegerValueField(.eventSourceUserData, value: 0x5745444E)
+    ev.post(tap: .cghidEventTap)
+    return true
+  }
+
+  func postUnicodeChar(_ unit: UniChar, down: Bool) -> Bool {
+    guard let ev = CGEvent(keyboardEventSource: eventSource, virtualKey: 0, keyDown: down) else {
+      return false
+    }
+    ev.flags = []
+    let chars: [UniChar] = [unit]
+    chars.withUnsafeBufferPointer { buf in
+      ev.keyboardSetUnicodeString(stringLength: 1, unicodeString: buf.baseAddress)
     }
     ev.setIntegerValueField(.eventSourceUserData, value: 0x5745444E)
     ev.post(tap: .cghidEventTap)
@@ -1909,8 +2175,26 @@ final class InputAutomationSocketServer {
   static let maxDragSteps = 50
   static let maxDragDelayMs = 100
   static let maxAbsScroll = 100
+  static let maxTypeTextLength = 128
   static let maxLineBytes = 65_536
   static let helloTimeoutSeconds = 2.0
+
+  static let allowedVirtualKeyCodes: Set<Int> = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+    21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38,
+    39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 53,
+    96, 97, 98, 99, 100, 101, 103, 109, 111, 115, 116, 117, 118, 119, 120,
+    121, 122, 123, 124, 125, 126
+  ]
+
+  static let modifierSpecMap: [String: (keyCode: CGKeyCode, flag: CGEventFlags)] = [
+    "command": (55, .maskCommand),
+    "shift": (56, .maskShift),
+    "option": (58, .maskAlternate),
+    "control": (59, .maskControl)
+  ]
+
+  typealias CaptureScreenHandler = (_ timeoutMs: Int, _ completion: @escaping (_ ok: Bool, _ data: [String: Any]?, _ message: String) -> Void) -> Void
 
   private let socketPath: String
   private let tokenPath: String
@@ -1918,6 +2202,7 @@ final class InputAutomationSocketServer {
   private let auditLogPath: String
   private let auditRotatePath: String
   private let poster: InputEventPoster
+  private let captureScreenHandler: CaptureScreenHandler?
   private let acceptQueue = DispatchQueue(label: "com.wednesday.input-socket.accept")
   private let execQueue = DispatchQueue(label: "com.wednesday.input-socket.exec")
   private let stateLock = NSLock()
@@ -1944,7 +2229,8 @@ final class InputAutomationSocketServer {
     socketPath: String = InputAutomationSocketServer.defaultProductionSocketPath(),
     poster: InputEventPoster = CGEventInputPoster(),
     writeTimeoutMs: Int32 = 250,
-    maxAuditBytes: off_t = 512 * 1024
+    maxAuditBytes: off_t = 512 * 1024,
+    captureScreenHandler: CaptureScreenHandler? = nil
   ) {
     self.socketPath = socketPath
     let dir = (socketPath as NSString).deletingLastPathComponent
@@ -1955,6 +2241,7 @@ final class InputAutomationSocketServer {
     self.poster = poster
     self.writeTimeoutMs = writeTimeoutMs
     self.maxAuditBytes = maxAuditBytes
+    self.captureScreenHandler = captureScreenHandler
   }
 
   private func setCloseOnExec(_ fd: Int32) -> Bool {
@@ -2335,10 +2622,13 @@ final class InputAutomationSocketServer {
     _ = conn.closeSafely()
   }
 
-  private func sendResponse(_ obj: [String: Any], to conn: InputSocketConnection) {
+  @discardableResult
+  private func sendResponse(_ obj: [String: Any], to conn: InputSocketConnection) -> Bool {
     if !conn.writeJson(obj, timeoutMs: writeTimeoutMs) {
       closeConnection(conn)
+      return false
     }
+    return true
   }
 
   private func appendInputAuditLog(connId: Int64, cmd: String, result: String) {
@@ -2562,7 +2852,45 @@ final class InputAutomationSocketServer {
       return
     }
 
-    let inputCommands: Set<String> = ["click", "double_click", "drag", "move", "scroll"]
+    if cmd == "capture_screen" {
+      var timeoutMs = 1500
+      if let rawTimeout = params["timeoutMs"] {
+        guard let t = finiteInt64(rawTimeout), t >= 200, t <= 2500 else {
+          sendResponse(["id": reqId, "ok": false, "message": "invalid_params"], to: conn)
+          return
+        }
+        timeoutMs = Int(t)
+      }
+      guard let handler = captureScreenHandler else {
+        sendResponse(["id": reqId, "ok": false, "message": "screen_capture_unavailable"], to: conn)
+        return
+      }
+      DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        let cleanupUndeliveredFile: ([String: Any]?) -> Void = { data in
+          if let fp = data?["framePath"] as? String,
+             fp != wednesdaySharedSkydiveFramePath {
+            _ = Darwin.unlink(fp)
+          }
+        }
+        guard let self = self, !conn.isClosed else { return }
+        handler(timeoutMs) { [weak self] ok, data, message in
+          guard let self = self, !conn.isClosed else {
+            if ok { cleanupUndeliveredFile(data) }
+            return
+          }
+          var resp: [String: Any] = ["id": reqId, "ok": ok, "message": message]
+          if let data = data {
+            resp["data"] = data
+          }
+          if !self.sendResponse(resp, to: conn), ok {
+            cleanupUndeliveredFile(data)
+          }
+        }
+      }
+      return
+    }
+
+    let inputCommands: Set<String> = ["click", "double_click", "drag", "move", "scroll", "key", "type_text"]
     guard inputCommands.contains(cmd) else {
       sendResponse(["id": reqId, "ok": false, "message": "unknown_command"], to: conn)
       return
@@ -2642,6 +2970,30 @@ final class InputAutomationSocketServer {
       guard let w1 = finiteInt64(params["wheel1"]),
             let w2 = finiteInt64(params["wheel2"]) else { return false }
       return abs(w1) <= Int64(Self.maxAbsScroll) && abs(w2) <= Int64(Self.maxAbsScroll)
+    case "key":
+      guard let rawCode = finiteInt64(params["keyCode"]),
+            Self.allowedVirtualKeyCodes.contains(Int(rawCode)) else {
+        return false
+      }
+      if let rawMods = params["modifiers"] {
+        guard let mods = rawMods as? [String], mods.count <= Self.modifierSpecMap.count else {
+          return false
+        }
+        var seen = Set<String>()
+        for mod in mods {
+          guard Self.modifierSpecMap[mod] != nil, seen.insert(mod).inserted else {
+            return false
+          }
+        }
+      }
+      return true
+    case "type_text":
+      guard let text = params["text"] as? String,
+            !text.isEmpty,
+            text.utf16.count <= Self.maxTypeTextLength else {
+        return false
+      }
+      return true
     default:
       return false
     }
@@ -2828,6 +3180,104 @@ final class InputAutomationSocketServer {
       let ok = poster.postScroll(wheel1: w1, wheel2: w2)
       finishWithAudit(ok, ok ? "ok" : "post_failed")
 
+    case "key":
+      let keyCode = CGKeyCode(finiteInt64(params["keyCode"])!)
+      let modNames = (params["modifiers"] as? [String]) ?? []
+      var cumulativeFlags = CGEventFlags()
+      var heldModifiers: [(keyCode: CGKeyCode, flag: CGEventFlags)] = []
+      var heldMainKey = false
+      defer {
+        if heldMainKey {
+          _ = poster.postKey(keyCode: keyCode, down: false, flags: cumulativeFlags)
+          heldMainKey = false
+        }
+        while let lastMod = heldModifiers.popLast() {
+          cumulativeFlags.remove(lastMod.flag)
+          _ = poster.postModifierKey(keyCode: lastMod.keyCode, down: false, flags: cumulativeFlags)
+        }
+      }
+
+      for name in modNames {
+        guard let spec = Self.modifierSpecMap[name] else {
+          finishWithAudit(false, "invalid_params")
+          return
+        }
+        if conn.isClosed { return }
+        if conn.isCancelled(id) {
+          finishWithAudit(false, "cancelled")
+          return
+        }
+        if nowMs() > deadlineMs {
+          finishWithAudit(false, "deadline_exceeded")
+          return
+        }
+        cumulativeFlags.insert(spec.flag)
+        guard poster.postModifierKey(keyCode: spec.keyCode, down: true, flags: cumulativeFlags) else {
+          finishWithAudit(false, "post_failed")
+          return
+        }
+        heldModifiers.append(spec)
+      }
+
+      if conn.isClosed { return }
+      if conn.isCancelled(id) {
+        finishWithAudit(false, "cancelled")
+        return
+      }
+      if nowMs() > deadlineMs {
+        finishWithAudit(false, "deadline_exceeded")
+        return
+      }
+      guard poster.postKey(keyCode: keyCode, down: true, flags: cumulativeFlags) else {
+        finishWithAudit(false, "post_failed")
+        return
+      }
+      heldMainKey = true
+      let upOk = poster.postKey(keyCode: keyCode, down: false, flags: cumulativeFlags)
+      heldMainKey = false
+      var modsOk = upOk
+      while let lastMod = heldModifiers.popLast() {
+        cumulativeFlags.remove(lastMod.flag)
+        if !poster.postModifierKey(keyCode: lastMod.keyCode, down: false, flags: cumulativeFlags) {
+          modsOk = false
+        }
+      }
+      finishWithAudit(modsOk, modsOk ? "ok" : "post_failed")
+
+    case "type_text":
+      let text = (params["text"] as? String) ?? ""
+      let units = Array(text.utf16)
+      var heldUnit: UniChar? = nil
+      defer {
+        if let u = heldUnit {
+          _ = poster.postUnicodeChar(u, down: false)
+          heldUnit = nil
+        }
+      }
+      for unit in units {
+        if conn.isClosed { return }
+        if conn.isCancelled(id) {
+          finishWithAudit(false, "cancelled")
+          return
+        }
+        if nowMs() > deadlineMs {
+          finishWithAudit(false, "deadline_exceeded")
+          return
+        }
+        guard poster.postUnicodeChar(unit, down: true) else {
+          finishWithAudit(false, "post_failed")
+          return
+        }
+        heldUnit = unit
+        guard poster.postUnicodeChar(unit, down: false) else {
+          heldUnit = nil
+          finishWithAudit(false, "post_failed")
+          return
+        }
+        heldUnit = nil
+      }
+      finishWithAudit(true, "ok")
+
     default:
       sendResponse(["id": id, "ok": false, "message": "unknown_command"], to: conn)
     }
@@ -2864,14 +3314,23 @@ private final class RecordingInputEventPoster: InputEventPoster {
   private let trusted: Bool
   private let fixtureDisplays: [[String: Any]]?
   private let fixtureMainId: UInt32?
+  private let failOnKeyEvent: Int?
+  private var keyEventCount = 0
   private let writeLock = NSLock()
   private let displayProvider = CGEventInputPoster()
 
-  init(logPath: String, trusted: Bool, fixtureDisplays: [[String: Any]]? = nil, fixtureMainId: UInt32? = nil) {
+  init(
+    logPath: String,
+    trusted: Bool,
+    fixtureDisplays: [[String: Any]]? = nil,
+    fixtureMainId: UInt32? = nil,
+    failOnKeyEvent: Int? = nil
+  ) {
     self.logPath = logPath
     self.trusted = trusted
     self.fixtureDisplays = fixtureDisplays
     self.fixtureMainId = fixtureMainId
+    self.failOnKeyEvent = failOnKeyEvent
     try? "".write(toFile: logPath, atomically: true, encoding: .utf8)
   }
 
@@ -2931,6 +3390,35 @@ private final class RecordingInputEventPoster: InputEventPoster {
 
   func postScroll(wheel1: Int32, wheel2: Int32) -> Bool {
     record(["event": "scroll", "wheel1": Int(wheel1), "wheel2": Int(wheel2)])
+    return true
+  }
+
+  private func nextKeyEventAllowed() -> Bool {
+    writeLock.lock()
+    keyEventCount += 1
+    let current = keyEventCount
+    writeLock.unlock()
+    if let failIdx = failOnKeyEvent, current == failIdx {
+      return false
+    }
+    return true
+  }
+
+  func postModifierKey(keyCode: CGKeyCode, down: Bool, flags: CGEventFlags) -> Bool {
+    guard nextKeyEventAllowed() else { return false }
+    record(["event": down ? "modifierDown" : "modifierUp", "keyCode": Int(keyCode), "flags": Int(flags.rawValue)])
+    return true
+  }
+
+  func postKey(keyCode: CGKeyCode, down: Bool, flags: CGEventFlags) -> Bool {
+    guard nextKeyEventAllowed() else { return false }
+    record(["event": down ? "keyDown" : "keyUp", "keyCode": Int(keyCode), "flags": Int(flags.rawValue)])
+    return true
+  }
+
+  func postUnicodeChar(_ unit: UniChar, down: Bool) -> Bool {
+    guard nextKeyEventAllowed() else { return false }
+    record(["event": down ? "unicodeDown" : "unicodeUp", "unit": Int(unit)])
     return true
   }
 }
@@ -3160,8 +3648,50 @@ private func runBlockedWriterCloseSelfTest() -> Int32 {
 }
 #endif
 
+enum GlobalKeyDownAction: Equatable {
+  case ignoreSynthetic
+  case handleEscape(isDoubleEsc: Bool, shouldCancel: Bool)
+  case triggerTakeover
+  case ignore
+}
+
 final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
-  private let inputSocketServer = InputAutomationSocketServer()
+  static func classifyGlobalKeyDown(
+    keyCode: UInt16,
+    eventSourceUserData: Int64?,
+    isDoubleEsc: Bool,
+    isManualOrbActive: Bool,
+    isVoiceBusy: Bool,
+    isSkydiveActive: Bool,
+    isSkydivePaused: Bool,
+    isSkydiveAgentControlling: Bool
+  ) -> GlobalKeyDownAction {
+    if eventSourceUserData == 0x5745444E {
+      return .ignoreSynthetic
+    }
+    if keyCode == 53 {
+      let shouldCancel = isDoubleEsc || isManualOrbActive || isVoiceBusy || isSkydiveActive
+      return .handleEscape(isDoubleEsc: isDoubleEsc, shouldCancel: shouldCancel)
+    }
+    if isSkydiveActive && !isSkydivePaused && isSkydiveAgentControlling {
+      return .triggerTakeover
+    }
+    return .ignore
+  }
+
+  private lazy var inputSocketServer = InputAutomationSocketServer(
+    captureScreenHandler: { [weak self] timeoutMs, completion in
+      guard let self = self else {
+        completion(false, nil, "screen_capture_unavailable")
+        return
+      }
+      if #available(macOS 12.3, *), let stream = self.skydiveScreenStream as? SkydiveScreenStream {
+        stream.captureFreshFrame(timeoutMs: timeoutMs, completion: completion)
+      } else {
+        completion(false, nil, "screen_capture_unavailable")
+      }
+    }
+  )
   private var helperStatusItem: NSMenuItem!
   private var statusItem: NSStatusItem!
   private var orbController: SiriOrbWindowController!
@@ -3305,26 +3835,43 @@ final class WednesdayMenuBarApp: NSObject, NSApplicationDelegate {
 
     NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
       guard let self = self else { return }
+      let userData = event.cgEvent?.getIntegerValueField(.eventSourceUserData)
+      if userData == 0x5745444E {
+        return
+      }
+      var isDoubleEsc = false
       if event.keyCode == 53 {
         let now = Date()
-        let isDoubleEsc = self.lastEscPressAt.map { now.timeIntervalSince($0) <= 0.6 } ?? false
+        isDoubleEsc = self.lastEscPressAt.map { now.timeIntervalSince($0) <= 0.6 } ?? false
         self.lastEscPressAt = now
-        if isDoubleEsc || self.isManualOrbActive || self.isVoiceBusy || self.isSkydiveActive {
-          DispatchQueue.main.async {
-            if isDoubleEsc {
-              self.syncScreenAssistance(active: false)
-              self.stopSkydiveMode()
-              self.cancelCurrentActivity()
-            } else if self.isSkydiveActive {
-              self.stopSkydiveMode()
-            } else {
-              self.cancelCurrentActivity()
-            }
-          }
-          return
-        }
       }
-      if self.isSkydiveActive && !self.isSkydivePaused && self.isSkydiveAgentControlling {
+      let action = Self.classifyGlobalKeyDown(
+        keyCode: event.keyCode,
+        eventSourceUserData: userData,
+        isDoubleEsc: isDoubleEsc,
+        isManualOrbActive: self.isManualOrbActive,
+        isVoiceBusy: self.isVoiceBusy,
+        isSkydiveActive: self.isSkydiveActive,
+        isSkydivePaused: self.isSkydivePaused,
+        isSkydiveAgentControlling: self.isSkydiveAgentControlling
+      )
+      switch action {
+      case .ignoreSynthetic, .ignore:
+        return
+      case .handleEscape(let dbl, let shouldCancel):
+        guard shouldCancel else { return }
+        DispatchQueue.main.async {
+          if dbl {
+            self.syncScreenAssistance(active: false)
+            self.stopSkydiveMode()
+            self.cancelCurrentActivity()
+          } else if self.isSkydiveActive {
+            self.stopSkydiveMode()
+          } else {
+            self.cancelCurrentActivity()
+          }
+        }
+      case .triggerTakeover:
         DispatchQueue.main.async {
           self.sendSkydiveMessage(["type": "manual_takeover"])
         }
@@ -4202,6 +4749,97 @@ func runSocketTestHarness() {
   if args.contains("--self-test-blocked-writer-close") {
     exit(runBlockedWriterCloseSelfTest())
   }
+  if args.contains("--self-test-capture-clock") {
+    let minMs = ScreenFrameClock.currentHostMs()
+    usleep(5_000)
+    let afterMs = ScreenFrameClock.currentHostMs()
+    guard minMs > 0,
+          afterMs >= minMs,
+          ScreenFrameClock.isFresh(sampleHostMs: minMs - 1, minCaptureHostMs: minMs) == false,
+          ScreenFrameClock.isFresh(sampleHostMs: -1, minCaptureHostMs: minMs) == false,
+          ScreenFrameClock.isFresh(sampleHostMs: 0, minCaptureHostMs: minMs) == false,
+          ScreenFrameClock.isFresh(sampleHostMs: minMs, minCaptureHostMs: minMs) == true,
+          ScreenFrameClock.isFresh(sampleHostMs: afterMs, minCaptureHostMs: minMs) == true else {
+      fputs("capture clock self-test mismatch\n", stderr)
+      exit(1)
+    }
+    exit(0)
+  }
+  if args.contains("--self-test-capture-file-isolation") {
+    let tmpDir = NSTemporaryDirectory() + "wed-cap-iso-\(UUID().uuidString)"
+    try? FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+    let sharedPath = (tmpDir as NSString).appendingPathComponent("shared-live-frame.png")
+    let payload = Data("SHARED".utf8)
+    _ = FileManager.default.createFile(atPath: sharedPath, contents: payload)
+    let p1 = SkydiveScreenStream.makeCaptureFilePath(dir: tmpDir, waiterId: 1, seq: 1)
+    let p2 = SkydiveScreenStream.makeCaptureFilePath(dir: tmpDir, waiterId: 2, seq: 1)
+    guard p1 != p2,
+          p1 != sharedPath,
+          p2 != sharedPath,
+          SkydiveScreenStream.writeRestrictedCaptureFile(Data("CAP1".utf8), to: p1),
+          SkydiveScreenStream.writeRestrictedCaptureFile(Data("CAP2".utf8), to: p2) else {
+      fputs("capture file creation failed\n", stderr)
+      exit(1)
+    }
+    var st1 = Darwin.stat()
+    var st2 = Darwin.stat()
+    guard Darwin.lstat(p1, &st1) == 0 && (st1.st_mode & 0o777) == 0o600,
+          Darwin.lstat(p2, &st2) == 0 && (st2.st_mode & 0o777) == 0o600 else {
+      fputs("capture file mode not 0600\n", stderr)
+      exit(2)
+    }
+    let stream = SkydiveScreenStream(framePath: sharedPath, captureDir: tmpDir)
+    stream.stop(consumer: "verify-1")
+    guard FileManager.default.fileExists(atPath: p1),
+          FileManager.default.fileExists(atPath: p2) else {
+      fputs("stop() deleted isolated capture file\n", stderr)
+      exit(3)
+    }
+    exit(0)
+  }
+  if args.contains("--self-test-keydown-monitor") {
+    let physicalKey = WednesdayMenuBarApp.classifyGlobalKeyDown(
+      keyCode: 0, eventSourceUserData: 0, isDoubleEsc: false,
+      isManualOrbActive: false, isVoiceBusy: false,
+      isSkydiveActive: true, isSkydivePaused: false, isSkydiveAgentControlling: true
+    )
+    let syntheticKey = WednesdayMenuBarApp.classifyGlobalKeyDown(
+      keyCode: 0, eventSourceUserData: 0x5745444E, isDoubleEsc: false,
+      isManualOrbActive: false, isVoiceBusy: false,
+      isSkydiveActive: true, isSkydivePaused: false, isSkydiveAgentControlling: true
+    )
+    let physicalEsc = WednesdayMenuBarApp.classifyGlobalKeyDown(
+      keyCode: 53, eventSourceUserData: 0, isDoubleEsc: false,
+      isManualOrbActive: false, isVoiceBusy: false,
+      isSkydiveActive: true, isSkydivePaused: false, isSkydiveAgentControlling: true
+    )
+    let physicalDoubleEsc = WednesdayMenuBarApp.classifyGlobalKeyDown(
+      keyCode: 53, eventSourceUserData: 0, isDoubleEsc: true,
+      isManualOrbActive: false, isVoiceBusy: false,
+      isSkydiveActive: true, isSkydivePaused: false, isSkydiveAgentControlling: true
+    )
+    let syntheticEsc = WednesdayMenuBarApp.classifyGlobalKeyDown(
+      keyCode: 53, eventSourceUserData: 0x5745444E, isDoubleEsc: true,
+      isManualOrbActive: false, isVoiceBusy: false,
+      isSkydiveActive: true, isSkydivePaused: false, isSkydiveAgentControlling: true
+    )
+    let idleKey = WednesdayMenuBarApp.classifyGlobalKeyDown(
+      keyCode: 0, eventSourceUserData: 0, isDoubleEsc: false,
+      isManualOrbActive: false, isVoiceBusy: false,
+      isSkydiveActive: true, isSkydivePaused: false, isSkydiveAgentControlling: false
+    )
+    guard physicalKey == .triggerTakeover,
+          syntheticKey == .ignoreSynthetic,
+          physicalEsc == .handleEscape(isDoubleEsc: false, shouldCancel: true),
+          physicalDoubleEsc == .handleEscape(isDoubleEsc: true, shouldCancel: true),
+          syntheticEsc == .ignoreSynthetic,
+          idleKey == .ignore else {
+      fputs("keydown monitor self-test mismatch\n", stderr)
+      exit(1)
+    }
+    exit(0)
+  }
   if args.contains("--self-test-cloexec") {
     let dir = (args.first { $0.hasPrefix("--dir=") }?.dropFirst("--dir=".count)).map(String.init) ?? ""
     guard !dir.isEmpty else { exit(2) }
@@ -4274,8 +4912,71 @@ func runSocketTestHarness() {
     fixtureDisplays = parsed
   }
   let fixtureMainId = UInt32(args.first { $0.hasPrefix("--fixture-main-id=") }?.dropFirst("--fixture-main-id=".count) ?? "")
-  let poster = RecordingInputEventPoster(logPath: logPath, trusted: trusted, fixtureDisplays: fixtureDisplays, fixtureMainId: fixtureMainId)
-  let server = InputAutomationSocketServer(socketPath: sockPath, poster: poster, writeTimeoutMs: writeTimeoutMs, maxAuditBytes: maxAuditBytes)
+  let failOnKeyEvent = Int(args.first { $0.hasPrefix("--fail-on-key-event=") }?.dropFirst("--fail-on-key-event=".count) ?? "")
+  let captureMode = (args.first { $0.hasPrefix("--capture-mode=") }?.dropFirst("--capture-mode=".count)).map(String.init) ?? "fresh"
+  let captureDir = (logPath as NSString).deletingLastPathComponent
+  var nextHarnessSeq: UInt64 = 0
+  let poster = RecordingInputEventPoster(
+    logPath: logPath,
+    trusted: trusted,
+    fixtureDisplays: fixtureDisplays,
+    fixtureMainId: fixtureMainId,
+    failOnKeyEvent: failOnKeyEvent
+  )
+  let server = InputAutomationSocketServer(
+    socketPath: sockPath,
+    poster: poster,
+    writeTimeoutMs: writeTimeoutMs,
+    maxAuditBytes: maxAuditBytes,
+    captureScreenHandler: { timeoutMs, completion in
+      let minHostMs = ScreenFrameClock.currentHostMs()
+      if captureMode == "denied" {
+        completion(false, nil, "screen_capture_denied")
+        return
+      }
+      if captureMode == "stale-timeout" {
+        let staleSampleHostMs = minHostMs - 50
+        if ScreenFrameClock.isFresh(sampleHostMs: staleSampleHostMs, minCaptureHostMs: minHostMs) {
+          completion(false, nil, "unexpected_stale_accept")
+          return
+        }
+        usleep(UInt32(min(timeoutMs, 250)) * 1000)
+        completion(false, nil, "screen_capture_timeout")
+        return
+      }
+      // "fresh" or "stale-then-fresh": verify stale sample rejected, then fresh post-request host timestamp accepted
+      let staleSampleHostMs = minHostMs - 25
+      guard !ScreenFrameClock.isFresh(sampleHostMs: staleSampleHostMs, minCaptureHostMs: minHostMs) else {
+        completion(false, nil, "stale_check_failed")
+        return
+      }
+      usleep(10_000)
+      let freshSampleHostMs = ScreenFrameClock.currentHostMs()
+      guard ScreenFrameClock.isFresh(sampleHostMs: freshSampleHostMs, minCaptureHostMs: minHostMs) else {
+        completion(false, nil, "screen_capture_timeout")
+        return
+      }
+      nextHarnessSeq &+= 1
+      let seq = nextHarnessSeq
+      let capturePath = SkydiveScreenStream.makeCaptureFilePath(dir: captureDir, waiterId: seq, seq: seq)
+      guard SkydiveScreenStream.writeRestrictedCaptureFile(Data("PNGFRESH".utf8), to: capturePath) else {
+        completion(false, nil, "screen_capture_unavailable")
+        return
+      }
+      completion(
+        true,
+        [
+          "framePath": capturePath,
+          "capturedAtHostMs": freshSampleHostMs,
+          "minCaptureHostMs": minHostMs,
+          "clock": ScreenFrameClock.clockName,
+          "frameSeq": Int(seq),
+          "transient": true
+        ],
+        "ok"
+      )
+    }
+  )
   switch server.start() {
   case .started:
     break

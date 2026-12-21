@@ -586,7 +586,11 @@ describe("Wednesday Core Swift InputAutomationSocketServer (#if TESTING binary)"
     chmodSync(dir, 0o700);
     try {
       const res = spawnSync(TEST_BIN, ["--self-test-cloexec", `--dir=${dir}`], { encoding: "utf8" });
-      assert.equal(res.status, 0, `stderr: ${res.stderr}`);
+      assert.equal(
+        res.status,
+        0,
+        `status=${res.status}, signal=${res.signal}, error=${res.error?.message ?? "none"}, stderr=${res.stderr}`
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -802,6 +806,197 @@ describe("Wednesday Core Swift InputAutomationSocketServer (#if TESTING binary)"
       proc.kill("SIGTERM");
       await new Promise((r) => proc.once("exit", r));
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("Synthetic keyboard: validates inputs, tags events 0x5745444E, releases modifiers on failure, redacts audit log, and classifies keyDown", async () => {
+    ensureTestBinary();
+    const keyMonitorCheck = spawnSync(TEST_BIN, ["--self-test-keydown-monitor"], { encoding: "utf8" });
+    assert.equal(keyMonitorCheck.status, 0, keyMonitorCheck.stderr);
+
+    const dir = mkdtempSync(join(tmpdir(), "wed-sock-kbd-"));
+    const sockPath = join(dir, "input.sock");
+    const tokenPath = join(dir, "input.token");
+    const logPath = join(dir, "events.jsonl");
+    const auditPath = join(dir, "input-audit.log");
+    const proc = await startSwiftTestServer(sockPath, logPath);
+    try {
+      const token = readFileSync(tokenPath, "utf8").trim();
+      const client = new InputSocketClient({ socketPath: sockPath, token });
+
+      // 1) Valid shortcut pairs modifierDown -> keyDown -> keyUp -> modifierUp with 0x5745444E
+      const combo = await client.request("key", { keyCode: 8, modifiers: ["command", "shift"] });
+      assert.equal(combo.ok, true);
+
+      // 2) Unicode type_text pairs unicodeDown/unicodeUp with 0x5745444E and never logs typed text in audit log
+      const secretText = "नमस्ते-secret123";
+      const typed = await client.request("type_text", { text: secretText });
+      assert.equal(typed.ok, true);
+
+      // 3) Invalid keycodes, modifiers, duplicates, and out-of-range text are rejected before posting
+      for (const [cmd, params] of [
+        ["key", { keyCode: 999, modifiers: [] }],
+        ["key", { keyCode: -1, modifiers: [] }],
+        ["key", { keyCode: 8, modifiers: ["super"] }],
+        ["key", { keyCode: 8, modifiers: ["command", "command"] }],
+        ["type_text", { text: "" }],
+        ["type_text", { text: "x".repeat(129) }]
+      ]) {
+        const bad = await client.request(cmd, params);
+        assert.equal(bad.ok, false);
+        assert.equal(bad.message, "invalid_params");
+      }
+      client.close();
+
+      const events = readFileSync(logPath, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l));
+      for (const ev of events) {
+        assert.equal(ev.userData, 0x5745444e);
+      }
+      const keyEvents = events.slice(0, 6);
+      assert.deepEqual(
+        keyEvents.map((e) => [e.event, e.keyCode]),
+        [
+          ["modifierDown", 55],
+          ["modifierDown", 56],
+          ["keyDown", 8],
+          ["keyUp", 8],
+          ["modifierUp", 56],
+          ["modifierUp", 55]
+        ]
+      );
+      const unicodeEvents = events.slice(6);
+      assert.equal(unicodeEvents.length, secretText.length * 2);
+      assert.equal(unicodeEvents[0]?.event, "unicodeDown");
+      assert.equal(unicodeEvents[1]?.event, "unicodeUp");
+
+      const auditRaw = readFileSync(auditPath, "utf8");
+      assert.equal(auditRaw.includes(secretText), false);
+      assert.equal(auditRaw.includes("secret123"), false);
+      assert.match(auditRaw, /"cmd":"type_text"/);
+    } finally {
+      proc.kill("SIGTERM");
+      await new Promise((r) => proc.once("exit", r));
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // 4) Modifier cleanup on mid-sequence event post failure (event #2 keyDown fails)
+    const dir2 = mkdtempSync(join(tmpdir(), "wed-sock-kbd-fail-"));
+    const sockPath2 = join(dir2, "input.sock");
+    const tokenPath2 = join(dir2, "input.token");
+    const logPath2 = join(dir2, "events2.jsonl");
+    const proc2 = await startSwiftTestServer(sockPath2, logPath2, ["--fail-on-key-event=2"]);
+    try {
+      const token2 = readFileSync(tokenPath2, "utf8").trim();
+      const client2 = new InputSocketClient({ socketPath: sockPath2, token: token2 });
+      const failRes = await client2.request("key", { keyCode: 8, modifiers: ["command"] });
+      assert.equal(failRes.ok, false);
+      assert.equal(failRes.message, "post_failed");
+      client2.close();
+
+      const events2 = readFileSync(logPath2, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l));
+      assert.deepEqual(
+        events2.map((e) => [e.event, e.keyCode]),
+        [
+          ["modifierDown", 55],
+          ["modifierUp", 55]
+        ]
+      );
+    } finally {
+      proc2.kill("SIGTERM");
+      await new Promise((r) => proc2.once("exit", r));
+      rmSync(dir2, { recursive: true, force: true });
+    }
+  });
+
+  it("PATCH 2 capture_screen: enforces auth, cm_host_time_ms freshness, timeout, and denial semantics", async () => {
+    ensureTestBinary();
+    const clockSelfTest = spawnSync(TEST_BIN, ["--self-test-capture-clock"], { encoding: "utf8" });
+    assert.equal(clockSelfTest.status, 0, clockSelfTest.stderr);
+
+    // 1) Unauthenticated capture_screen rejected & fresh capture validated
+    const dir = mkdtempSync(join(tmpdir(), "wed-sock-cap-"));
+    const sockPath = join(dir, "input.sock");
+    const tokenPath = join(dir, "input.token");
+    const logPath = join(dir, "events.jsonl");
+    const proc = await startSwiftTestServer(sockPath, logPath, ["--capture-mode=fresh"]);
+    try {
+      const unauthSock = net.createConnection({ path: sockPath });
+      const unauthReply = await new Promise((resolve) => {
+        let buf = "";
+        unauthSock.on("data", (c) => {
+          buf += c.toString("utf8");
+          if (buf.includes("\n")) resolve(JSON.parse(buf.trim()));
+        });
+        unauthSock.write(`${JSON.stringify({ id: 1, cmd: "capture_screen", params: { timeoutMs: 500 } })}\n`);
+      });
+      unauthSock.destroy();
+      assert.equal(unauthReply.ok, false);
+      assert.equal(unauthReply.message, "unauthorized");
+
+      const token = readFileSync(tokenPath, "utf8").trim();
+      const client = new InputSocketClient({ socketPath: sockPath, token });
+
+      const badTimeout = await client.request("capture_screen", { timeoutMs: 50 });
+      assert.equal(badTimeout.ok, false);
+      assert.equal(badTimeout.message, "invalid_params");
+
+      const fresh = await client.request("capture_screen", { timeoutMs: 500 }, { timeoutMs: 2000 });
+      assert.equal(fresh.ok, true);
+      const data = /** @type {{ clock: string, capturedAtHostMs: number, minCaptureHostMs: number, framePath: string }} */ (fresh.data);
+      assert.equal(data.clock, "cm_host_time_ms");
+      assert.ok(data.capturedAtHostMs >= data.minCaptureHostMs);
+      assert.equal(existsSync(data.framePath), true);
+      client.close();
+    } finally {
+      proc.kill("SIGTERM");
+      await new Promise((r) => proc.once("exit", r));
+      rmSync(dir, { recursive: true, force: true });
+    }
+
+    // 2) Denied capture mode returns screen_capture_denied cleanly
+    const dirDenied = mkdtempSync(join(tmpdir(), "wed-sock-cap-den-"));
+    const procDenied = await startSwiftTestServer(join(dirDenied, "input.sock"), join(dirDenied, "events.jsonl"), [
+      "--capture-mode=denied"
+    ]);
+    try {
+      const token = readFileSync(join(dirDenied, "input.token"), "utf8").trim();
+      const client = new InputSocketClient({ socketPath: join(dirDenied, "input.sock"), token });
+      const res = await client.request("capture_screen", { timeoutMs: 500 }, { timeoutMs: 2000 });
+      assert.equal(res.ok, false);
+      assert.equal(res.fallback, false);
+      assert.equal(res.message, "screen_capture_denied");
+      client.close();
+    } finally {
+      procDenied.kill("SIGTERM");
+      await new Promise((r) => procDenied.once("exit", r));
+      rmSync(dirDenied, { recursive: true, force: true });
+    }
+
+    // 3) Stale-only stream times out with screen_capture_timeout
+    const dirTimeout = mkdtempSync(join(tmpdir(), "wed-sock-cap-to-"));
+    const procTimeout = await startSwiftTestServer(join(dirTimeout, "input.sock"), join(dirTimeout, "events.jsonl"), [
+      "--capture-mode=stale-timeout"
+    ]);
+    try {
+      const token = readFileSync(join(dirTimeout, "input.token"), "utf8").trim();
+      const client = new InputSocketClient({ socketPath: join(dirTimeout, "input.sock"), token });
+      const res = await client.request("capture_screen", { timeoutMs: 200 }, { timeoutMs: 2000 });
+      assert.equal(res.ok, false);
+      assert.equal(res.fallback, false);
+      assert.equal(res.message, "screen_capture_timeout");
+      client.close();
+    } finally {
+      procTimeout.kill("SIGTERM");
+      await new Promise((r) => procTimeout.once("exit", r));
+      rmSync(dirTimeout, { recursive: true, force: true });
     }
   });
 });

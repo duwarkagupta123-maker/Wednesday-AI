@@ -264,11 +264,17 @@ export class SkydiveScreenContext {
   /**
    * Capture or reuse the latest live ScreenCaptureKit frame, skipping redundant vision
    * calls when neither frame mtime nor active window changed.
-   * @param {{ question?: string, maxFrameAgeMs?: number, forceAnalyze?: boolean, includeElements?: boolean }} [options]
+   * When `requireFreshFrame` is true (e.g., post-action verification), never reuses an
+   * older on-disk frame and requests a fresh post-action ScreenCaptureKit capture through
+   * the authenticated input socket first (failing closed without standalone screencapture
+   * fallback if the socket request was delivered and failed).
+   * @param {{ question?: string, maxFrameAgeMs?: number, forceAnalyze?: boolean, includeElements?: boolean, requireFreshFrame?: boolean, captureTimeoutMs?: number }} [options]
    */
   async observe(options = {}) {
     const startedAt = performance.now();
     const maxAgeMs = options.maxFrameAgeMs ?? 2000;
+    const requireFreshFrame = Boolean(options.requireFreshFrame);
+    const captureTimeoutMs = typeof options.captureTimeoutMs === "number" ? options.captureTimeoutMs : 1500;
     const question =
       options.question?.trim() ||
       "Describe the active UI, visible buttons, text fields, dialogs, and current state concisely in 1-2 sentences.";
@@ -281,7 +287,7 @@ export class SkydiveScreenContext {
     let source = /** @type {"screen_capture_kit" | "screencapture" | "none"} */ ("none");
     let transient = false;
 
-    if (existsSync(this.#liveFramePath)) {
+    if (!requireFreshFrame && existsSync(this.#liveFramePath)) {
       try {
         const stat = statSync(this.#liveFramePath);
         frameAgeMs = Math.max(0, Date.now() - stat.mtimeMs);
@@ -291,13 +297,13 @@ export class SkydiveScreenContext {
           source = "screen_capture_kit";
         }
       } catch {
-        // Fall back to transient screencapture below.
+        // Fall back to authenticated socket capture or transient screencapture below.
       }
     }
 
     // Avoid redundant Vision API calls if frame bytes/mtime and window have not changed
     let frameHash = "";
-    if (source === "screen_capture_kit" && framePath) {
+    if (!requireFreshFrame && source === "screen_capture_kit" && framePath) {
       try {
         frameHash = createHash("sha256").update(readFileSync(framePath)).digest("hex");
       } catch {
@@ -306,6 +312,7 @@ export class SkydiveScreenContext {
     }
 
     if (
+      !requireFreshFrame &&
       source === "screen_capture_kit" &&
       !options.forceAnalyze &&
       (frameMtimeMs === this.#lastAnalyzedMtimeMs || (frameHash && frameHash === this.#lastFrameHash)) &&
@@ -325,6 +332,83 @@ export class SkydiveScreenContext {
         provider: "cached-frame",
         screenMs: Math.round(performance.now() - startedAt)
       };
+    }
+
+    if (!framePath && this.#inputClient) {
+      const sockRes = await this.#inputClient.request(
+        "capture_screen",
+        { timeoutMs: captureTimeoutMs },
+        { timeoutMs: captureTimeoutMs + 500 }
+      );
+      if (!sockRes.fallback) {
+        if (!sockRes.ok) {
+          return {
+            ok: false,
+            source: "none",
+            activeApp: win.activeApp,
+            windowTitle: win.windowTitle,
+            summary: "",
+            changed: false,
+            frameAgeMs: -1,
+            stale: true,
+            elements: [],
+            screenMs: Math.round(performance.now() - startedAt),
+            error: sockRes.message || "Screen capture unavailable."
+          };
+        }
+        const data = /** @type {{ framePath?: unknown, capturedAtHostMs?: unknown, minCaptureHostMs?: unknown, clock?: unknown, transient?: unknown } | undefined} */ (
+          sockRes.data
+        );
+        const capPath = typeof data?.framePath === "string" ? data.framePath : "";
+        const isTransientCapture = Boolean(capPath && capPath !== this.#liveFramePath && (data?.transient === true || !("transient" in (data ?? {}))));
+        const capHostMs = typeof data?.capturedAtHostMs === "number" ? data.capturedAtHostMs : Number.NaN;
+        const minHostMs = typeof data?.minCaptureHostMs === "number" ? data.minCaptureHostMs : Number.NaN;
+        const validClock = data?.clock === "cm_host_time_ms";
+        const validFreshness =
+          validClock &&
+          Number.isFinite(capHostMs) &&
+          Number.isFinite(minHostMs) &&
+          capHostMs > 0 &&
+          minHostMs > 0 &&
+          capHostMs >= minHostMs;
+        let validFile = false;
+        let capMtime = 0;
+        if (capPath && existsSync(capPath)) {
+          try {
+            const st = statSync(capPath);
+            validFile = st.size > 0;
+            capMtime = st.mtimeMs;
+          } catch {
+            validFile = false;
+          }
+        }
+        if (!validFreshness || !validFile) {
+          if (isTransientCapture && capPath !== this.#liveFramePath && existsSync(capPath)) {
+            try {
+              rmSync(capPath, { force: true });
+            } catch {
+              // Ignore cleanup errors for rejected transient files.
+            }
+          }
+          return {
+            ok: false,
+            source: "none",
+            activeApp: win.activeApp,
+            windowTitle: win.windowTitle,
+            summary: "",
+            changed: false,
+            frameAgeMs: -1,
+            stale: true,
+            elements: [],
+            screenMs: Math.round(performance.now() - startedAt),
+            error: "Screen capture returned a stale or invalid frame."
+          };
+        }
+        framePath = capPath;
+        frameMtimeMs = capMtime;
+        source = "screen_capture_kit";
+        transient = isTransientCapture;
+      }
     }
 
     if (!framePath) {
@@ -351,6 +435,13 @@ export class SkydiveScreenContext {
     }
 
     try {
+      if (source === "screen_capture_kit" && framePath) {
+        try {
+          frameHash = createHash("sha256").update(readFileSync(framePath)).digest("hex");
+        } catch {
+          frameHash = "";
+        }
+      }
       const elements = options.includeElements ? await this.getAccessibilityElements(10) : [];
       let summary = "";
       let provider = "accessibility-metadata";
@@ -384,8 +475,12 @@ export class SkydiveScreenContext {
         screenMs: Math.round(performance.now() - startedAt)
       };
     } finally {
-      if (transient && framePath && existsSync(framePath)) {
-        rmSync(framePath, { force: true });
+      if (transient && framePath && framePath !== this.#liveFramePath && existsSync(framePath)) {
+        try {
+          rmSync(framePath, { force: true });
+        } catch {
+          // Ignore transient cleanup failure.
+        }
       }
     }
   }
@@ -403,6 +498,8 @@ export class SkydiveScreenContext {
   async verifyActionOutcome({ intent, beforeApp, beforeWindow, beforeSummary }) {
     const observation = await this.observe({
       forceAnalyze: true,
+      requireFreshFrame: Boolean(this.#inputClient),
+      captureTimeoutMs: 1500,
       question: `We just ran '${intent.action}' with ${JSON.stringify(intent.params ?? {})}. Did the screen update as intended? Answer concisely.`
     });
 
