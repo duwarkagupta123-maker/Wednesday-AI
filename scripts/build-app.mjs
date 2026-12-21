@@ -43,11 +43,29 @@ export function buildInfoPlist() {
 }
 
 /**
+ * Resolve optional codesign invocation args for LUCKY_SIGN_IDENTITY.
+ * Returns null when LUCKY_SIGN_IDENTITY is unset/empty so ad-hoc linker signing is preserved.
+ * Never alters bundle ID, display name, or entitlements.
+ * @param {string} appPath
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {readonly string[] | null}
+ */
+export function resolveSigningArgs(appPath, env = process.env) {
+  const rawIdentity = env["LUCKY_SIGN_IDENTITY"];
+  const identity = typeof rawIdentity === "string" ? rawIdentity.trim() : "";
+  if (!identity) {
+    return null;
+  }
+  return Object.freeze(["--force", "--sign", identity, appPath]);
+}
+
+/**
  * Compile Lucky.app into the target directory.
  * @param {string} [outputRoot]
+ * @param {Record<string, string | undefined>} [env]
  * @returns {string} Path to Lucky.app
  */
-export function buildLuckyApp(outputRoot = projectRoot) {
+export function buildLuckyApp(outputRoot = projectRoot, env = process.env) {
   const appPath = join(outputRoot, "Lucky.app");
   const macosDir = join(appPath, "Contents", "MacOS");
   mkdirSync(macosDir, { recursive: true });
@@ -89,6 +107,17 @@ export function buildLuckyApp(outputRoot = projectRoot) {
 
   if (res.status !== 0) {
     throw new Error(`swiftc failed: ${res.stderr || res.stdout || "unknown error"}`);
+  }
+
+  const signArgs = resolveSigningArgs(appPath, env);
+  if (signArgs) {
+    const signRes = spawnSync("codesign", [...signArgs], {
+      cwd: projectRoot,
+      encoding: "utf8"
+    });
+    if (signRes.status !== 0) {
+      throw new Error(`codesign failed: ${signRes.stderr || signRes.stdout || "unknown error"}`);
+    }
   }
 
   return appPath;

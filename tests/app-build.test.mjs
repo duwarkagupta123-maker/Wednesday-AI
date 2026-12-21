@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { buildInfoPlist } from "../scripts/build-app.mjs";
+import { buildInfoPlist, resolveSigningArgs } from "../scripts/build-app.mjs";
 
 describe("Lucky.app builder", () => {
   it("generates valid LSUIElement Info.plist with Lucky branding and preserved com.wednesday.menubar bundle ID", () => {
@@ -13,5 +13,14 @@ describe("Lucky.app builder", () => {
     assert.match(plist, /NSMicrophoneUsageDescription/);
     assert.match(plist, /NSSpeechRecognitionUsageDescription/);
     assert.match(plist, /NSAppleEventsUsageDescription/);
+  });
+
+  it("keeps ad-hoc default when LUCKY_SIGN_IDENTITY is unset and uses stable identity when configured", () => {
+    assert.equal(resolveSigningArgs("/tmp/Lucky.app", {}), null);
+    assert.equal(resolveSigningArgs("/tmp/Lucky.app", { LUCKY_SIGN_IDENTITY: "   " }), null);
+    assert.deepEqual(
+      resolveSigningArgs("/tmp/Lucky.app", { LUCKY_SIGN_IDENTITY: "Lucky Local Dev" }),
+      ["--force", "--sign", "Lucky Local Dev", "/tmp/Lucky.app"]
+    );
   });
 });
